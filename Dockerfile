@@ -26,7 +26,7 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
 
 # Pin the current Copilot CLI so model updates cannot reuse a stale `latest`
 # install layer. The version can also be overridden with an ACR build argument.
-ARG COPILOT_CLI_VERSION=1.0.95
+ARG COPILOT_CLI_VERSION=1.0.117
 RUN npm install -g "@github/copilot@${COPILOT_CLI_VERSION}" paper-search-mcp-nodejs
 
 # Create workspace directory

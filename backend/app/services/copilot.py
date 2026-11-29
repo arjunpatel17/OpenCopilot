@@ -210,9 +210,12 @@ def _resolve_model_args(model: str | None) -> list[str]:
     return ["--model", model]
 
 
-def _resolve_reasoning_args() -> list[str]:
+def _resolve_reasoning_args(model: str | None = None) -> list[str]:
     """Set effort explicitly so persisted CLI preferences cannot change the default."""
     effort = settings.copilot_reasoning_effort
+    if effort and model in {"claude-haiku-4.5", "auto"}:
+        logger.info("Model %s has no configurable reasoning effort; omitting the effort flag", model)
+        return []
     return ["--reasoning-effort", effort] if effort else []
 
 
@@ -247,15 +250,17 @@ async def run_code_chat(prompt: str, agent_name: str | None = None, *, model_nam
     if agent_name:
         args.extend(["--agent", agent_name])
     args.extend(_resolve_model_args(model))
-    args.extend(_resolve_reasoning_args())
+    reasoning_args = _resolve_reasoning_args(model)
+    args.extend(reasoning_args)
+    reasoning_effort = reasoning_args[-1] if reasoning_args else ""
     args.extend(["-p", prompt])
 
     # Truncate prompt for display
     display_prompt = prompt[:120] + ("..." if len(prompt) > 120 else "")
     proc_id = f"code-{id(args)}-{time.time()}"
-    _active_processes[proc_id] = {"prompt": display_prompt, "model": model, "reasoning_effort": settings.copilot_reasoning_effort, "started": time.time(), "status": "running"}
-    _emit_log({"type": "process_start", "prompt": display_prompt, "model": model, "reasoning_effort": settings.copilot_reasoning_effort})
-    logger.info("Copilot process starting", extra={"agent_name": agent_name, "model": model, "reasoning_effort": settings.copilot_reasoning_effort})
+    _active_processes[proc_id] = {"prompt": display_prompt, "model": model, "reasoning_effort": reasoning_effort, "started": time.time(), "status": "running"}
+    _emit_log({"type": "process_start", "prompt": display_prompt, "model": model, "reasoning_effort": reasoning_effort})
+    logger.info("Copilot process starting", extra={"agent_name": agent_name, "model": model, "reasoning_effort": reasoning_effort})
 
     try:
         async for chunk in _run_jsonl_stream(args):
@@ -295,15 +300,17 @@ async def run_plan_mode(prompt: str, agent_name: str | None = None, *, model_nam
     if agent_name:
         args.extend(["--agent", agent_name])
     args.extend(_resolve_model_args(model))
-    args.extend(_resolve_reasoning_args())
+    reasoning_args = _resolve_reasoning_args(model)
+    args.extend(reasoning_args)
+    reasoning_effort = reasoning_args[-1] if reasoning_args else ""
     args.extend(["-p", combined])
 
     # Track process for logs
     display_prompt = prompt[:120] + ("..." if len(prompt) > 120 else "")
     proc_id = f"plan-{id(args)}-{time.time()}"
-    _active_processes[proc_id] = {"prompt": display_prompt, "model": model, "reasoning_effort": settings.copilot_reasoning_effort, "started": time.time(), "status": "running"}
-    _emit_log({"type": "process_start", "prompt": display_prompt, "model": model, "reasoning_effort": settings.copilot_reasoning_effort})
-    logger.info("Copilot plan process starting", extra={"agent_name": agent_name, "model": model, "reasoning_effort": settings.copilot_reasoning_effort})
+    _active_processes[proc_id] = {"prompt": display_prompt, "model": model, "reasoning_effort": reasoning_effort, "started": time.time(), "status": "running"}
+    _emit_log({"type": "process_start", "prompt": display_prompt, "model": model, "reasoning_effort": reasoning_effort})
+    logger.info("Copilot plan process starting", extra={"agent_name": agent_name, "model": model, "reasoning_effort": reasoning_effort})
 
     try:
         async for chunk in _run_jsonl_stream(args):
@@ -557,17 +564,17 @@ def get_mcp_servers() -> list[dict]:
 
 # ========== Model discovery ==========
 
-# Public fallback catalog verified against the Copilot model API and supported
-# model documentation on 2026-10-10. Account policies may narrow this list.
+# Public fallback catalog verified against the Copilot CLI, model API and
+# supported model documentation on 2026-11-29. Account policies may narrow it.
 # https://docs.github.com/en/copilot/reference/ai-models/supported-models
+_AUTO_MODEL = {"id": "auto", "name": "Auto"}
+
 _DEFAULT_MODELS = [
     {"group": "Claude", "models": [
         {"id": "claude-opus-5.5", "name": "Claude Opus 5.5"},
         {"id": "claude-opus-5.5-1m", "name": "Claude Opus 5.5 (1M context)"},
-        {"id": "claude-opus-5", "name": "Claude Opus 5"},
-        {"id": "claude-opus-5-1m", "name": "Claude Opus 5 (1M context)"},
-        {"id": "claude-opus-4.8", "name": "Claude Opus 4.8"},
-        {"id": "claude-opus-4.8-1m", "name": "Claude Opus 4.8 (1M context)"},
+        {"id": "claude-opus-4.8-fast", "name": "Claude Opus 4.8 (fast mode, preview)"},
+        {"id": "claude-opus-4.8-fast-1m", "name": "Claude Opus 4.8 (fast mode, preview, 1M context)"},
         {"id": "claude-sonnet-5.5", "name": "Claude Sonnet 5.5"},
         {"id": "claude-sonnet-5.5-1m", "name": "Claude Sonnet 5.5 (1M context)"},
         {"id": "claude-sonnet-5", "name": "Claude Sonnet 5"},
@@ -577,35 +584,42 @@ _DEFAULT_MODELS = [
         {"id": "claude-haiku-4.5", "name": "Claude Haiku 4.5"},
     ]},
     {"group": "GPT", "models": [
+        {"id": "gpt-6.2-sol", "name": "GPT-6.2 Sol"},
+        {"id": "gpt-6.2-astra", "name": "GPT-6.2 Astra"},
         {"id": "gpt-6.1-sol", "name": "GPT-6.1 Sol"},
+        {"id": "gpt-6.1-terra", "name": "GPT-6.1 Terra"},
         {"id": "gpt-6-astra", "name": "GPT-6 Astra"},
         {"id": "gpt-6-sol", "name": "GPT-6 Sol"},
         {"id": "gpt-6-luna", "name": "GPT-6 Luna"},
         {"id": "gpt-5.6-sol", "name": "GPT-5.6 Sol"},
-        {"id": "gpt-5.6-terra", "name": "GPT-5.6 Terra"},
         {"id": "gpt-5.6-luna", "name": "GPT-5.6 Luna"},
-        {"id": "gpt-5.5", "name": "GPT-5.5"},
-        {"id": "gpt-5.4", "name": "GPT-5.4"},
-        {"id": "gpt-5.4-mini", "name": "GPT-5.4 mini"},
         {"id": "gpt-5.3-codex", "name": "GPT-5.3-Codex"},
-        {"id": "gpt-5-mini", "name": "GPT-5 mini"},
     ]},
     {"group": "Gemini", "models": [
+        {"id": "gemini-4-neon", "name": "Gemini 4 Neon"},
+        {"id": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"},
+        {"id": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+        {"id": "gemini-4-argon", "name": "Gemini 4 Argon"},
         {"id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"},
-        {"id": "gemini-3.7-flash", "name": "Gemini 3.7 Flash"},
     ]},
     {"group": "Microsoft", "models": [
+        {"id": "mai-code-2", "name": "MAI Code 2"},
+        {"id": "mai-code-2-flash", "name": "MAI Code 2 Flash"},
         {"id": "mai-code-1.1-flash", "name": "MAI-Code-1.1-Flash"},
     ]},
     {"group": "Grok", "models": [
         {"id": "grok-4.7", "name": "Grok 4.7"},
         {"id": "grok-4.6", "name": "Grok 4.6"},
-        {"id": "grok-4.5", "name": "Grok 4.5"},
     ]},
+    {"group": "Kimi", "models": [
+        {"id": "kimi-k3", "name": "Kimi K3"},
+    ]},
+    {"group": "Automatic", "models": [_AUTO_MODEL]},
 ]
 
-# Explicitly supported CLI tier aliases, not an inference from native context
-# size. GPT/Gemini models with large native windows do not need a tier flag.
+# Verified CLI long-context tiers. The public model API reports standard-tier
+# limits, so those limits cannot establish whether the 1M tier is available.
+# Native large windows on other models do not imply a CLI tier.
 _LONG_CONTEXT_ALIASES = {
     model["id"][:-len(_LONG_CONTEXT_SUFFIX)]: model
     for group in _DEFAULT_MODELS
@@ -647,6 +661,9 @@ def _group_catalog_models(models: list) -> list[dict]:
         name = model.get("name")
         if not isinstance(name, str) or not name.strip():
             name = model_id
+        # Fable retains prompts/outputs by default; do not offer it.
+        if model_id.lower().startswith("claude-fable-"):
+            continue
         # Some internal-only entries are still marked picker/policy enabled.
         if "internal" in f"{model_id} {name}".lower() or model_id in seen:
             continue
@@ -660,20 +677,28 @@ def _group_catalog_models(models: list) -> list[dict]:
         if not isinstance(supports, dict) or supports.get("tool_calls") is not True:
             continue
 
-        group = next((group for prefix, group in providers if model_id.startswith(prefix)), "Other")
+        group = "Automatic" if model_id == "auto" else next(
+            (group for prefix, group in providers if model_id.startswith(prefix)), "Other",
+        )
         if group == "Other" and len(model_id) > 1 and model_id[0] == "o" and model_id[1].isdigit():
             group = "OpenAI Reasoning"
         groups.setdefault(group, []).append({"id": model_id, "name": name})
         seen.add(model_id)
 
         alias = _LONG_CONTEXT_ALIASES.get(model_id)
-        limits = capabilities.get("limits") or {}
-        context_size = limits.get("max_context_window_tokens", 0) if isinstance(limits, dict) else 0
-        if alias and isinstance(context_size, (int, float)) and context_size >= 1000000 and alias["id"] not in seen:
+        if alias and alias["id"] not in seen:
             groups[group].append(dict(alias))
             seen.add(alias["id"])
 
-    return [{"group": group, "models": models} for group, models in groups.items()]
+    if groups and "auto" not in seen:
+        groups["Automatic"] = [dict(_AUTO_MODEL)]
+    ordered_groups = [group for _, group in providers if group in groups]
+    ordered_groups.extend(
+        group for group in groups if group not in ordered_groups and group != "Automatic"
+    )
+    if "Automatic" in groups:
+        ordered_groups.append("Automatic")
+    return [{"group": group, "models": groups[group]} for group in ordered_groups]
 
 
 async def discover_models() -> list[dict]:

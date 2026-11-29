@@ -75,15 +75,18 @@ Or create agents via the web UI after deployment.
 
 ### Children's storybooks
 
-The `storybook-creator` agent and `children-storybook` skill use the Little Story Library engine, copied from the ChildrensBooks repository into `workspace/tools/childrens-books/` together with its existing books. Every finished book is collected in **`workspace/output/childrens-books/<slug>/`**: the reading PDF, offline HTML reader, page overview, manuscript and research notes, plus `print/` when printer files are requested.
+The `storybook-creator` agent and `children-storybook` skill use the Little Story Library engine, copied from the ChildrensBooks repository into `workspace/tools/childrens-books/` together with its existing books. Every finished book is collected in **`workspace/output/childrens-books/<slug>/`**: the reading PDF, offline HTML reader, page overview, manuscript and research notes, plus any current `print/`, `video/`, `instagram/` or `story-video/` exports. Collection checks each social/video package against its own caption or script as well as the book's sources.
 
 ```
 /agent storybook-creator A gentle Ramayan story about Shabari for ages 1–2
 /storybook-creator Make printer files for where-is-ghanshyam
+/agent story-video Prepare a one-minute video kit for neelkanth-and-the-gentle-lion
+/agent instagram-carousel Prepare the same book for Instagram
 ```
 
 - **Local:** install Node.js 22 or newer, then run `npm ci` once in `workspace/tools/childrens-books`.
-- **Azure:** `./update.sh` rebuilds the image with Node.js 22, the engine's packages and Chromium. Narrated video needs macOS voices, so the container cannot export video.
+- **Azure:** `./update.sh` rebuilds the image with Node.js 22, the engine's packages and Chromium. One-minute story-video kits work in the container: text-free page PNGs, a script of at most 24 sentences/60 seconds preserving the moral, and scenes of at most ten images with separate covers. Higgsfield is not connected; nothing is uploaded or generated there. Locally animated, narrated MP4s still require macOS voices.
+- **Book revisions:** every finished book needs `instagram.json` with exactly five relevant hashtags. Keep any `story-video.json` and exported packages in step with revised words, moral and pictures; use the canonical illustration and full-page review checklists.
 - **Refresh the engine** after committing changes in ChildrensBooks. This overwrites engine files and same-named books but keeps books created here:
   `git -C ../ChildrensBooks archive HEAD | tar -x -C workspace/tools/childrens-books`
 
@@ -220,10 +223,21 @@ Add `--model <id>` to any message to use a specific model:
 
 Use `/models` in Telegram or `GET /api/models` for the current account's model
 choices. OpenCopilot reads the authenticated Copilot model catalog, excludes
-hidden, policy-disabled, internal-only, and non-tool-capable models, and refreshes
+hidden, policy-disabled, internal-only, non-tool-capable, and Claude Fable models, and refreshes
 the cache on access after five minutes. Failed requests retain the last successful
 catalog and retry after one minute; before discovery, a current public fallback
 list is used. Model discovery does not run an AI prompt or consume an LLM turn.
+
+The November 29, 2026 catalog includes Claude Opus 5.5, Opus 4.8 fast (preview),
+Sonnet 5/5.5 and Haiku 4.5/5.5; GPT-6.2 Sol/Astra, GPT-6.1 Sol/Terra, GPT-6
+Sol/Luna/Astra, GPT-5.6 Sol/Luna and GPT-5.3-Codex; Gemini 4
+Argon/Carbon/Hydrogen/Neon and 3.8 Flash; MAI Code 2/2 Flash and
+MAI-Code-1.1-Flash; Grok 4.6/4.7; Kimi K3; and Auto. Claude and GPT appear first.
+Retired public choices are removed from the fallback; any remaining annual-plan
+exceptions are shown only when the authenticated account offers them. Fable is
+excluded from both catalogs because Anthropic retains its prompts/outputs by
+default. The container pins Copilot CLI **1.0.117**; rebuild with `./update.sh`
+to apply these changes to Azure.
 
 The default is **Claude Opus 5.5, 1M context, High reasoning**
 (`COPILOT_MODEL=claude-opus-5.5-1m`, `COPILOT_REASONING_EFFORT=high`).
@@ -231,11 +245,15 @@ Both code/agent runs and read-only plan mode pass `--reasoning-effort high`
 explicitly, rather than inheriting a saved CLI preference. Override
 `COPILOT_REASONING_EFFORT` to change it, or set it to an empty string to leave
 the CLI's effort setting untouched. Per-request model overrides still win over
-`COPILOT_MODEL`; the configured reasoning effort applies to both modes.
+`COPILOT_MODEL`; the configured reasoning effort applies to both modes. Haiku
+4.5 and Auto have no configurable fixed effort, so those runs omit that flag and
+log the exception.
 
 The `-1m` choices for supported Claude
 models map to the base model ID plus the CLI's `--context long_context` option;
-they are not separate model IDs. Other providers use their native context limits.
+they are not separate model IDs. These verified CLI tiers are independent of
+the standard context limit returned by the public model API. Other providers
+use their native context limits.
 Availability still depends on the Copilot account's plan and model policies.
 
 ### Introspection commands

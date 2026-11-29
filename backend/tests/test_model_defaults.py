@@ -53,6 +53,9 @@ class DefaultSettingsTests(unittest.TestCase):
                 self.assertIn('"COPILOT_MODEL=$COPILOT_MODEL"', source)
                 self.assertIn('"COPILOT_REASONING_EFFORT=$COPILOT_REASONING_EFFORT"', source)
 
+    def test_container_pins_the_current_cli(self):
+        self.assertIn("ARG COPILOT_CLI_VERSION=1.0.117", (ROOT / "Dockerfile").read_text())
+
 
 class CliDefaultArgumentsTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -105,6 +108,16 @@ class CliDefaultArgumentsTests(unittest.IsolatedAsyncioTestCase):
             for runner in (copilot.run_code_chat, copilot.run_plan_mode):
                 args = await self.collect(runner)
                 self.assertNotIn("--reasoning-effort", args)
+
+    async def test_non_reasoning_choices_omit_effort_and_report_the_effective_setting(self):
+        for model in ("claude-haiku-4.5", "auto"):
+            for runner in (copilot.run_code_chat, copilot.run_plan_mode):
+                with patch.object(copilot, "_emit_log") as emit, self.assertLogs(copilot.logger, level="INFO"):
+                    args = await self.collect(runner, model_name=model)
+                self.assertEqual(args[args.index("--model") + 1], model)
+                self.assertNotIn("--reasoning-effort", args)
+                start = next(call.args[0] for call in emit.call_args_list if call.args[0]["type"] == "process_start")
+                self.assertEqual(start["reasoning_effort"], "")
 
 
 if __name__ == "__main__":
