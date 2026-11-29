@@ -5,6 +5,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     git \
     gnupg \
+    libatomic1 \
     && rm -rf /var/lib/apt/lists/*
 
 # Node.js 22 (official build) for npm-installed CLIs and Node-based workspace
