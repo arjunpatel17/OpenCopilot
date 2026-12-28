@@ -351,44 +351,22 @@ async def _notify_telegram(
 
     try:
         from telegram import Bot
+        from app.services.telegram_bot import send_markdown
+        from app.services.telegram_format import code, escape
         bot = Bot(token=settings.telegram_bot_token)
 
+        name = f"{code(job.agent_name)} (ID: `{job.id}`)"
         if error:
-            text = f"❌ Cron job `{job.agent_name}` (ID: `{job.id}`) failed:\n{error[:200]}"
-            await bot.send_message(chat_id=job.chat_id, text=text, parse_mode="Markdown")
+            text = f"❌ Cron job {name} failed:\n{escape(error[:200])}"
         elif not job.email:
             # No email — send full results in Telegram
-            header = f"✅ Cron job `{job.agent_name}` (ID: `{job.id}`) completed.\n\n"
-            full_text = header + (output if output else "(no output)")
-            for chunk in _split_telegram_message(full_text):
-                await bot.send_message(chat_id=job.chat_id, text=chunk)
+            text = f"✅ Cron job {name} completed.\n\n{output or '(no output)'}"
         elif not email_sent:
-            reason = f"\nReason: {email_error}" if email_error else ""
-            text = f"⚠️ Cron job `{job.agent_name}` (ID: `{job.id}`) completed, but the email to {job.email} failed to send.{reason}"
-            await bot.send_message(chat_id=job.chat_id, text=text, parse_mode="Markdown")
+            reason = f"\nReason: {escape(email_error)}" if email_error else ""
+            text = f"⚠️ Cron job {name} completed, but the email to {escape(job.email)} failed to send.{reason}"
         else:
-            text = f"✅ Cron job `{job.agent_name}` (ID: `{job.id}`) completed. Results emailed to {job.email}."
-            await bot.send_message(chat_id=job.chat_id, text=text, parse_mode="Markdown")
-
-        return True
+            text = f"✅ Cron job {name} completed. Results emailed to {escape(job.email)}."
+        return await send_markdown(bot, job.chat_id, text) is not None
     except Exception:
         logger.exception("Failed to send Telegram notification for job %s", job.id)
         return False
-
-
-def _split_telegram_message(text: str, max_len: int = 4096) -> list[str]:
-    """Split a long message into chunks that fit Telegram's message size limit."""
-    if len(text) <= max_len:
-        return [text]
-    chunks = []
-    while text:
-        if len(text) <= max_len:
-            chunks.append(text)
-            break
-        # Try to split at a newline
-        split_at = text.rfind("\n", 0, max_len)
-        if split_at < max_len // 2:
-            split_at = max_len
-        chunks.append(text[:split_at])
-        text = text[split_at:].lstrip("\n")
-    return chunks

@@ -8,6 +8,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from telegram.error import BadRequest, TimedOut
+
 from app.services import telegram_approvals, telegram_bot, telegram_chat
 from app.services.higgsfield_gateway import Answer
 
@@ -113,6 +115,43 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Here is", self.texts())
         self.assertNotIn("No response", self.texts())
 
+    async def test_a_long_formatted_reply_is_kept_up_to_date_as_it_is_written(self):
+        chat: dict[int, tuple] = {}
+
+        async def send_message(text, entities=(), **_kwargs):
+            chat[len(chat)] = text, [entity.type.value for entity in entities or ()]
+            return SimpleNamespace(message_id=len(chat) - 1)
+
+        async def edit_message_text(message_id, text, entities=(), **_kwargs):
+            if next(failures, None):
+                raise TimedOut()
+            chat[message_id] = text, [entity.type.value for entity in entities or ()]
+
+        async def run(*_args, **_kwargs):
+            yield "**Pla"
+            yield "n**\n\n" + "word " * 700
+            yield f"{telegram_bot.TOOL_EVENT_PREFIX}create|Creating a_b_c.md\n"
+            yield "```\n" + "code\n" * 300 + "```\n**End**"
+
+        failures = iter([True, True])
+        self.bot.send_message, self.bot.edit_message_text = send_message, edit_message_text
+        with (
+            patch.object(telegram_bot.copilot, "run_code_chat", run),
+            patch.object(telegram_bot, "EDIT_INTERVAL_SEC", 0),
+        ):
+            await self.send(message("/agent stocks AAPL"))
+        (first, first_formats), (second, second_formats) = chat.values()
+        self.assertTrue(first.startswith("Plan\n\nword word"))
+        self.assertTrue(first.endswith("⚡ Creating a_b_c.md"))
+        self.assertTrue(second.startswith("code\ncode") and second.endswith("End"))
+        self.assertEqual((first_formats, second_formats), (["bold"], ["pre", "bold"]))
+
+    async def test_a_message_whose_formatting_is_refused_is_sent_plain(self):
+        self.bot.send_message.side_effect = [BadRequest("Entity_bounds_invalid"), SimpleNamespace(message_id=1)]
+        self.assertIsNotNone(await telegram_bot.send_markdown(self.bot, CHAT, "**Plan**"))
+        sent = self.bot.send_message.await_args.kwargs
+        self.assertEqual((sent["text"], "entities" in sent), ("Plan", False))
+
     async def test_history_keeps_the_end_of_a_long_reply(self):
         self.reply = "research " * 2000 + "Total: 12 credits. Go ahead?"
         await self.send(message("/agent story-designer Krishna"))
@@ -122,14 +161,18 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
     async def test_a_run_block_becomes_a_button_that_works_once(self):
         self.reply = "Step 1 is done.\n```run\n/agent story-designer Book: krishna\n```"
         await self.send(message("/agent stocks AAPL"))
-        button = self.bot.send_message.await_args_list[-1].kwargs["reply_markup"].inline_keyboard[0][0]
+        reply, offer = (call.kwargs for call in self.bot.send_message.await_args_list)
+        self.assertEqual(reply["text"], "Step 1 is done.")
+        self.assertIn("/agent story-designer Book: krishna", offer["text"])
+        button = offer["reply_markup"].inline_keyboard[0][0]
         self.assertIn("story-designer", button.text)
         self.forget_process()
         await self.send(tap(button.callback_data, "stranger"))
         self.assertEqual(len(self.runs), 1)
         await self.send(tap(button.callback_data))
         await self.send(tap(button.callback_data))
-        self.assertEqual([(run["prompt"], run["history"]) for run in self.runs[1:]], [("Book: krishna", "")])
+        run, = self.runs[1:]
+        self.assertEqual((run["prompt"].splitlines()[0], run["history"]), ("Book: krishna", ""))
 
     async def test_review_files_from_this_run_are_sent_into_the_chat(self):
         review = self.workspace / "output/childrens-books/krishna/review"

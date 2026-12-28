@@ -94,6 +94,7 @@ OpenCopilot is a cloud-native application that lets users run GitHub Copilot age
 │           ├── higgsfield_gateway.py  # Guard and approval for every Higgsfield call
 │           ├── telegram_approvals.py  # Approve / Decline buttons
 │           ├── telegram_chat.py    # Per-chat history and state (blob-backed)
+│           ├── telegram_format.py  # Markdown → Telegram formatting
 │           └── telegram_bot.py     # Telegram message handling
 ├── frontend/
 │   ├── index.html               # Two-panel dashboard (file explorer + logs)
@@ -156,7 +157,7 @@ Telegram ──webhook──▶ /api/telegram/webhook ──▶ telegram_bot.py
                                                     └── store history (10 turns, 12,000 chars)
 ```
 
-Commands like `/agent <name> <prompt>` trigger the same Copilot service. Responses are streamed by editing the Telegram message progressively. Per-chat history (last 10 turns, in `sessions/telegram/`) provides conversation context. It is stored because the app usually scales to zero before the user replies.
+Commands like `/agent <name> <prompt>` trigger the same Copilot service. Responses are streamed by editing the Telegram message progressively. Every message is written in standard Markdown and sent with `send_markdown`: `telegram_format.py` parses it into text plus Telegram's own formatting, so new code never uses a `parse_mode` or escapes by hand (`escape`, `code`, `link` and `quote` make plain text safe). Per-chat history (last 10 turns, in `sessions/telegram/`) provides conversation context. It is stored because the app usually scales to zero before the user replies.
 
 ### Paid requests (Higgsfield)
 

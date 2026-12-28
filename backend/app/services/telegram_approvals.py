@@ -9,6 +9,7 @@ from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup
 
 from app.config import settings
 from app.services.higgsfield_gateway import Answer
+from app.services.telegram_format import escape
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +57,7 @@ async def ask(bot: Bot, chat_id: int, request: str) -> Answer:
     outcome: Answer | None = None
     message = None
     try:
-        message = await _send(bot, chat_id, f"💳 Paid Higgsfield request\n\n{text}", InlineKeyboardMarkup([[
+        message = await _send(bot, chat_id, f"💳 **Paid Higgsfield request**\n\n{escape(text)}", InlineKeyboardMarkup([[
             InlineKeyboardButton("✅ Approve", callback_data=f"{APPROVE}:{token}"),
             InlineKeyboardButton("✖️ Decline", callback_data=f"{DECLINE}:{token}"),
         ]]))
@@ -76,14 +77,14 @@ async def ask(bot: Bot, chat_id: int, request: str) -> Answer:
             update.add_done_callback(_updates.discard)
 
 
-async def _send(bot: Bot, chat_id: int, text: str, keyboard: InlineKeyboardMarkup):
-    from app.services.telegram_bot import _send_safe
-    return await _send_safe(bot, chat_id, text, reply_markup=keyboard)
+async def _send(bot: Bot, chat_id: int, markdown: str, keyboard: InlineKeyboardMarkup):
+    from app.services.telegram_bot import send_markdown
+    return await send_markdown(bot, chat_id, markdown, reply_markup=keyboard)
 
 
 async def _show_outcome(bot: Bot, chat_id: int, message_id: int, text: str, outcome: Answer | None) -> None:
-    from app.services.telegram_bot import _edit_safe
-    await _edit_safe(bot, chat_id, message_id, f"{_OUTCOMES[outcome]}\n\n{text}")
+    from app.services.telegram_bot import edit_markdown
+    await edit_markdown(bot, chat_id, message_id, f"**{_OUTCOMES[outcome]}**\n\n{escape(text)}")
 
 
 def answer(action: str, token: str, chat_id: int) -> str:

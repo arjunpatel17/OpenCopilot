@@ -312,6 +312,9 @@ class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ModelConsumerTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.enterContext(patch("app.services.telegram_bot._MIN_SEND_GAP_SEC", 0))
+
     async def test_models_api_refreshes_the_catalog(self):
         from app.main import list_models
 
@@ -330,14 +333,14 @@ class ModelConsumerTests(unittest.IsolatedAsyncioTestCase):
         discover.assert_awaited_once()
         self.assertIn("gpt-6.1-sol", bot.send_message.call_args.kwargs["text"])
 
-    async def test_telegram_model_names_are_markdown_escaped(self):
+    async def test_telegram_shows_model_names_exactly(self):
         from app.services.telegram_bot import _handle_cmd_models
 
         groups = [{"group": "Other", "models": [{"id": "future-model", "name": "Future_Model *Preview* [test]"}]}]
         bot = AsyncMock()
         with patch.object(copilot, "discover_models", AsyncMock(return_value=groups)):
             await _handle_cmd_models(bot, 123)
-        self.assertIn(r"Future\_Model \*Preview\* \[test]", bot.send_message.call_args.kwargs["text"])
+        self.assertIn("Future_Model *Preview* [test]", bot.send_message.call_args.kwargs["text"])
 
     async def test_telegram_large_catalog_is_split_into_safe_messages(self):
         from app.services.telegram_bot import _handle_cmd_models
@@ -350,7 +353,7 @@ class ModelConsumerTests(unittest.IsolatedAsyncioTestCase):
         messages = [call.kwargs["text"] for call in bot.send_message.call_args_list]
         self.assertGreater(len(messages), 1)
         self.assertTrue(all(len(message) <= 4096 for message in messages))
-        self.assertTrue(all(f"`{model['id']}`" in "\n".join(messages) for model in models))
+        self.assertTrue(all(f"• {model['id']} — " in "\n".join(messages) for model in models))
 
 
 if __name__ == "__main__":

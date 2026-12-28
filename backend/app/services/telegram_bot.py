@@ -3,17 +3,20 @@ import logging
 import re
 import time
 import httpx
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, suppress
 from functools import partial
 from pathlib import Path
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, Bot
+from urllib.parse import quote as quote_url
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Update, Bot
 from telegram.constants import ChatAction
-from telegram.error import RetryAfter, TimedOut, NetworkError
+from telegram.error import BadRequest, NetworkError, RetryAfter, TelegramError, TimedOut
 from app.models.agent import AgentDetail
 from app.services import (
     agent_parser, copilot, higgsfield, higgsfield_gateway, replica_lease, telegram_approvals, telegram_chat,
+    telegram_format,
 )
 from app.services.copilot import TOOL_EVENT_PREFIX
+from app.services.telegram_format import code, escape, link, quote
 from app.config import settings
 
 logger = logging.getLogger(__name__)
@@ -27,6 +30,12 @@ RUN_BLOCK_RE = re.compile(r"```run[ \t]*\n(/.+?)\n?```", re.DOTALL)
 RUN_ACTION = "run"
 MAX_RUN_BUTTONS = 3
 MAX_COMMAND_CHARS = 3500
+
+# Added to every prompt from Telegram.
+REPLY_STYLE = (
+    "(I read your replies in Telegram on a phone. Write them in Markdown, in short paragraphs, and put options, steps "
+    "and results in lists rather than long sentences. If your instructions set a format, follow that instead.)"
+)
 
 # Files an agent leaves in output/<collection>/<item>/review/ are sent into the
 # chat, so pictures and clips can be judged before anything more is paid for.
@@ -44,7 +53,7 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 #
 # Long agent runs (esp. the stocks-social-media agent running across 10+
 # tickers with nested sub-agents) emit hundreds of tool events. Each time
-# the streamed response_text overflows Telegram's 4096-char limit, the
+# the streamed reply overflows Telegram's 4096-char limit, the
 # streaming loop creates a NEW message via bot.send_message(...). Many
 # back-to-back send_message calls trip Telegram's per-chat rate limit
 # (~1 msg/sec sustained) and the API returns RetryAfter.
@@ -130,6 +139,11 @@ async def _send_safe(
                 "Telegram send_message still failing after RetryAfter retry: %s", e2
             )
             return None
+    except BadRequest as e:
+        logger.warning("Telegram refused a message to chat %s: %s", chat_id, e)
+        if kwargs.pop("entities", None):  # better without its formatting than not at all
+            return await _send_safe(bot, chat_id, text, **kwargs)
+        return None
     except (TimedOut, NetworkError) as e:
         logger.warning("Telegram network error on send to chat %s: %s", chat_id, e)
         return None
@@ -144,44 +158,89 @@ async def _edit_safe(
     message_id: int,
     text: str,
     **kwargs,
-) -> None:
-    """bot.edit_message_text with RetryAfter handling.
+) -> bool:
+    """bot.edit_message_text with RetryAfter handling. Returns whether the message is up to date.
 
-    Failures (including the common "message is not modified" no-op edit
-    error) are logged at debug and never re-raised, so the streaming loop
+    Failures are logged at debug and never re-raised, so the streaming loop
     cannot be killed by a transient Telegram error.
     """
-    try:
-        await bot.edit_message_text(
-            chat_id=chat_id, message_id=message_id, text=text, **kwargs
-        )
-        return
-    except RetryAfter as e:
-        wait = min(float(e.retry_after) + 1.0, _MAX_RETRY_WAIT_SEC)
-        logger.warning(
-            "Telegram RetryAfter %.1fs on edit in chat %s; pausing",
-            wait, chat_id,
-        )
-        await asyncio.sleep(wait)
+    for attempt in range(2):
         try:
-            await bot.edit_message_text(
-                chat_id=chat_id, message_id=message_id, text=text, **kwargs
-            )
-        except Exception:
-            pass
-    except (TimedOut, NetworkError) as e:
-        logger.debug("Telegram network error on edit in chat %s: %s", chat_id, e)
-    except Exception:
-        # edit_message_text raises 'message is not modified' when the text
-        # hasn't changed; that's an expected no-op for our streaming loop.
-        pass
+            await bot.edit_message_text(chat_id=chat_id, message_id=message_id, text=text, **kwargs)
+            return True
+        except RetryAfter as e:
+            wait = min(float(e.retry_after) + 1.0, _MAX_RETRY_WAIT_SEC)
+            logger.warning("Telegram RetryAfter %.1fs on edit in chat %s; pausing", wait, chat_id)
+            if attempt == 0:
+                await asyncio.sleep(wait)
+        except BadRequest as e:
+            if "not modified" in str(e).lower():
+                return True
+            logger.debug("Telegram refused an edit in chat %s: %s", chat_id, e)
+            if not kwargs.pop("entities", None):
+                return False
+        except Exception as e:
+            logger.debug("Telegram error on edit in chat %s: %s", chat_id, e)
+            return False
+    return False
 
 
-def _escape_md(text: str) -> str:
-    """Escape Telegram Markdown v1 special characters in plain text."""
-    for ch in ('_', '*', '`', '['):
-        text = text.replace(ch, f'\\{ch}')
-    return text
+# ========== Formatted messages ==========
+
+def _formatting(message: telegram_format.Message) -> dict:
+    return {"entities": message.entities, "link_preview_options": LinkPreviewOptions(is_disabled=True)}
+
+
+async def send_markdown(bot: Bot, chat_id: int, markdown: str, **kwargs):
+    """Send Markdown, as several messages if it is long. Options such as buttons go with the last.
+
+    Returns the last message, or None if any of them couldn't be sent.
+    """
+    sent = None
+    messages = telegram_format.render(markdown)
+    for message in messages:
+        options = kwargs if message is messages[-1] else {}
+        sent = await _send_safe(bot, chat_id, message.text, **_formatting(message), **options)
+        if sent is None:
+            return None
+    return sent
+
+
+async def edit_markdown(bot: Bot, chat_id: int, message_id: int, markdown: str) -> bool:
+    message = telegram_format.render(markdown)[0]
+    return await _edit_safe(bot, chat_id, message_id, message.text, **_formatting(message))
+
+
+class _LiveReply:
+    """A reply that is shown while it is being written, in as many messages as it needs."""
+
+    def __init__(self, bot: Bot, chat_id: int):
+        self._bot = bot
+        self._chat_id = chat_id
+        self._shown: list[tuple[int, telegram_format.Message]] = []
+
+    async def show(self, markdown: str, *, unfinished: bool = False) -> bool:
+        """Bring the chat up to date. Returns whether everything was delivered."""
+        messages = telegram_format.render(markdown, unfinished=unfinished)
+        delivered = True
+        for index, message in enumerate(messages):
+            if index == len(self._shown):
+                sent = await _send_safe(self._bot, self._chat_id, message.text, **_formatting(message))
+                if sent is None:
+                    return False
+                self._shown.append((sent.message_id, message))
+                continue
+            message_id, shown = self._shown[index]
+            if shown != message:
+                if await _edit_safe(self._bot, self._chat_id, message_id, message.text, **_formatting(message)):
+                    self._shown[index] = (message_id, message)
+                else:
+                    delivered = False
+        while len(self._shown) > len(messages):
+            message_id, _ = self._shown.pop()
+            with suppress(TelegramError):
+                await self._bot.delete_message(chat_id=self._chat_id, message_id=message_id)
+        return delivered
 
 # ========== Per-chat concurrency locks ==========
 
@@ -218,53 +277,62 @@ async def _send_typing_loop(bot: Bot, chat_id: int, stop_event: asyncio.Event):
 
 # ========== Command handlers ==========
 
-HELP_TEXT = (
-    "⚡ *OpenCopilot Bot*\n\n"
-    "Send any message to chat with GitHub Copilot\\.\n\n"
-    "*Modes:*\n"
-    "`/agent <name> <prompt>` — Run an agent \\(full tools\\)\n"
-    "`/plan <prompt>` — Plan mode \\(read\\-only, no edits\\)\n"
-    "`/plan <agent> <prompt>` — Plan with an agent\n\n"
-    "*Email Reports:*\n"
-    "Add `\\-\\-email <addr>` to any agent/plan command to email the full report:\n"
-    "`/agent stock\\-analysis AAPL \\-\\-email me@co\\.com`\n\n"
-    "*Scheduled Jobs:*\n"
-    "`/cron <schedule> <agent> <prompt> [\\-\\-email <addr>]` — Schedule a recurring agent run\n"
-    "`/cron \\.\\.\\. \\-\\-time HH:MM` — Set a specific run time \\(UTC\\)\n"
-    "`/crons` — List your scheduled jobs\n"
-    "`/uncron <id>` — Delete a scheduled job\n"
-    "Schedules: `every 1h`, `every 6h`, `daily`, `weekly`, `weekdays`\n\n"
-    "*Introspection:*\n"
-    "`/agents` — List available agents\n"
-    "`/skills` — List available skills\n"
-    "`/models` — List available AI models\n"
-    "`/mcps` — List MCP servers\n"
-    "`/files` — List workspace files\n"
-    "`/version` — Show CLI version\n"
-    "`/higgsfield` — Connect Higgsfield for pictures and videos\n"
-    "`/clear` — Clear conversation history\n"
-    "`/help` — Show this help\n\n"
-    "*CLI pass\\-through:*\n"
-    "`/explain <prompt>` — Explain code or concepts\n"
-    "`/suggest <prompt>` — Suggest a shell command\n\n"
-    "*Examples:*\n"
-    "• Hello, help me write a Python script\n"
-    "• /agent stock\\-analysis\\-pro AAPL at \\$242\\.50\n"
-    "• /plan Analyze the codebase and propose refactoring\n"
-    "• /cron daily stock\\-analysis AAPL\n"
-    "• /cron daily stock\\-analysis AAPL \\-\\-email me@co\\.com\n"
-    "• /cron daily stock\\-analysis AAPL \\-\\-email me@co\\.com \\-\\-time 08:00\n"
-    "• /mcps\n"
-    "• /explain What does asyncio\\.gather do?\n\n"
-    "*Model selection:*\n"
-    "Add `\\-\\-model <id>` to any message:\n"
-    "• \\-\\-model claude\\-opus\\-5\\.5\\-1m explain quantum computing\n"
-    "• /agent stock\\-analysis \\-\\-model gpt\\-6\\.1\\-sol AAPL"
-)
+HELP_TEXT = """\
+⚡ **OpenCopilot Bot**
+
+Send any message to chat with GitHub Copilot.
+
+**Modes**
+- `/agent <name> <prompt>` — Run an agent (full tools)
+- `/plan <prompt>` — Plan mode (read-only, no edits)
+- `/plan <agent> <prompt>` — Plan with an agent
+
+**Email reports**
+Add `--email <addr>` to any agent or plan command to email the full report:
+`/agent stock-analysis AAPL --email me@co.com`
+
+**Scheduled jobs**
+- `/cron <schedule> <agent> <prompt> [--email <addr>]` — Schedule a recurring agent run
+- `/cron ... --time HH:MM` — Set a specific run time (UTC)
+- `/crons` — List your scheduled jobs
+- `/uncron <id>` — Delete a scheduled job
+
+Schedules: `every 1h`, `every 6h`, `daily`, `weekly`, `weekdays`
+
+**Introspection**
+- `/agents` — List available agents
+- `/skills` — List available skills
+- `/models` — List available AI models
+- `/mcps` — List MCP servers
+- `/files` — List workspace files
+- `/version` — Show CLI version
+- `/higgsfield` — Connect Higgsfield for pictures and videos
+- `/clear` — Clear conversation history
+- `/help` — Show this help
+
+**CLI pass-through**
+- `/explain <prompt>` — Explain code or concepts
+- `/suggest <prompt>` — Suggest a shell command
+
+**Examples**
+- `Hello, help me write a Python script`
+- `/agent stock-analysis-pro AAPL at $242.50`
+- `/plan Analyze the codebase and propose refactoring`
+- `/cron daily stock-analysis AAPL`
+- `/cron daily stock-analysis AAPL --email me@co.com`
+- `/cron daily stock-analysis AAPL --email me@co.com --time 08:00`
+- `/mcps`
+- `/explain What does asyncio.gather do?`
+
+**Model selection**
+Add `--model <id>` to any message:
+- `--model claude-opus-5.6-1m explain quantum computing`
+- `/agent stock-analysis --model gpt-6.3-astra AAPL`
+"""
 
 
 async def _handle_cmd_help(bot: Bot, chat_id: int) -> None:
-    await bot.send_message(chat_id=chat_id, text=HELP_TEXT, parse_mode="MarkdownV2")
+    await send_markdown(bot, chat_id, HELP_TEXT)
 
 
 async def _handle_cmd_agents(bot: Bot, chat_id: int) -> None:
@@ -274,15 +342,13 @@ async def _handle_cmd_agents(bot: Bot, chat_id: int) -> None:
     if not agents:
         await bot.send_message(chat_id=chat_id, text="No agents configured. Create agents in the web app or add .agent.md files.")
         return
-    lines = ["🤖 *Available Agents:*\n"]
+    lines = ["🤖 **Available agents**\n"]
     for a in agents:
-        desc = f" — {_escape_md(a.description)}" if a.description else ""
+        desc = f" — {escape(' '.join(a.description.split()))}" if a.description else ""
         skills_info = f" ({a.skills_count} skills)" if a.skills_count else ""
-        lines.append(f"• `{a.name}`{desc}{skills_info}")
-    lines.append(f"\nUse: /agent <name> <prompt>")
-    text = "\n".join(lines)
-    for chunk in _split_message(text):
-        await bot.send_message(chat_id=chat_id, text=chunk, parse_mode="Markdown")
+        lines.append(f"- {code(a.name)}{desc}{skills_info}")
+    lines.append("\nUse: `/agent <name> <prompt>`")
+    await send_markdown(bot, chat_id, "\n".join(lines))
 
 
 async def _handle_cmd_skills(bot: Bot, chat_id: int) -> None:
@@ -296,20 +362,17 @@ async def _handle_cmd_skills(bot: Bot, chat_id: int) -> None:
                 fm, _ = parse_markdown_file(raw)
                 name = fm.get("name", f.stem.removesuffix(".skill"))
                 desc = fm.get("description", "")
-                skills.append((name, _escape_md(desc) if desc else ""))
+                skills.append((name, desc))
             except Exception:
                 continue
 
     if not skills:
         await bot.send_message(chat_id=chat_id, text="No skills configured. Create skills in the web app or add .skill.md files.")
         return
-    lines = ["🧩 *Available Skills:*\n"]
+    lines = ["🧩 **Available skills**\n"]
     for name, desc in skills:
-        desc_text = f" — {desc}" if desc else ""
-        lines.append(f"• `{name}`{desc_text}")
-    text = "\n".join(lines)
-    for chunk in _split_message(text):
-        await bot.send_message(chat_id=chat_id, text=chunk, parse_mode="Markdown")
+        lines.append(f"- {code(name)}" + (f" — {escape(' '.join(desc.split()))}" if desc else ""))
+    await send_markdown(bot, chat_id, "\n".join(lines))
 
 
 async def _handle_cmd_mcps(bot: Bot, chat_id: int) -> None:
@@ -317,21 +380,21 @@ async def _handle_cmd_mcps(bot: Bot, chat_id: int) -> None:
     if not servers:
         await bot.send_message(chat_id=chat_id, text="No MCP servers configured.")
         return
-    lines = ["🔌 *MCP Servers:*\n"]
+    lines = ["🔌 **MCP servers**\n"]
     for s in servers:
         cmd = s.get("command", "")
         source = s.get("source", "")
         type_str = s.get("type", "stdio")
         args = " ".join(s.get("args", []))
-        line = f"• *{s['name']}*"
+        line = f"- **{escape(s['name'])}**"
         if source:
-            line += f" [{source}]"
+            line += f" ({escape(source)})"
         if cmd and cmd != "(bundled with Copilot CLI)":
-            line += f"\n  `{cmd} {args}`".rstrip()
+            line += f"\n  {code(f'{cmd} {args}'.strip())}"
         elif type_str == "built-in":
             line += " (built-in)"
         lines.append(line)
-    await bot.send_message(chat_id=chat_id, text="\n".join(lines), parse_mode="Markdown")
+    await send_markdown(bot, chat_id, "\n".join(lines))
 
 
 async def _handle_cmd_files(bot: Bot, chat_id: int) -> None:
@@ -350,29 +413,29 @@ async def _handle_cmd_files(bot: Bot, chat_id: int) -> None:
     except Exception:
         pass
 
-    lines = ["📁 *Workspace Files:*\n"]
+    lines = ["📁 **Workspace files**\n"]
 
     def _render_tree(nodes, prefix="", depth=0):
         for node in nodes:
-            indent = "  " * depth
+            indent = "\u00a0\u00a0" * depth  # plain spaces would make a code block
             path = f"{prefix}/{node.name}" if prefix else node.name
             if node.is_folder:
-                lines.append(f"{indent}📁 {node.name}")
+                lines.append(f"{indent}📁 {escape(node.name)}")
                 if node.children:
                     _render_tree(node.children, path, depth + 1)
+            elif app_base_url:
+                lines.append(f"{indent}📄 {_file_link(app_base_url, path, node.name)}")
             else:
-                icon = "📄"
-                if app_base_url:
-                    lines.append(f"{indent}{icon} [{node.name}]({app_base_url}/api/files/content/{path})")
-                else:
-                    lines.append(f"{indent}{icon} {node.name}")
+                lines.append(f"{indent}📄 {escape(node.name)}")
 
     _render_tree(tree)
     if app_base_url:
-        lines.append(f"\n[Open File Explorer]({app_base_url})")
-    text = "\n".join(lines)
-    for chunk in _split_message(text):
-        await bot.send_message(chat_id=chat_id, text=chunk, parse_mode="Markdown", disable_web_page_preview=True)
+        lines.append(f"\n{link('Open File Explorer', app_base_url)}")
+    await send_markdown(bot, chat_id, "\n".join(lines))
+
+
+def _file_link(app_base_url: str, path: str, text: str) -> str:
+    return link(text, f"{app_base_url}/api/files/content/{quote_url(path)}")
 
 
 async def _handle_cmd_version(bot: Bot, chat_id: int) -> None:
@@ -382,15 +445,14 @@ async def _handle_cmd_version(bot: Bot, chat_id: int) -> None:
 
 async def _handle_cmd_models(bot: Bot, chat_id: int) -> None:
     model_groups = await copilot.discover_models()
-    lines = ["🧠 *Available Models:*\n"]
+    lines = ["🧠 **Available models**\n"]
     for group in model_groups:
-        lines.append(f"*{group['group']}:*")
+        lines.append(f"**{escape(group['group'])}**")
         for m in group["models"]:
-            lines.append(f"  • `{m['id']}` — {_escape_md(m['name'])}")
+            lines.append(f"- {code(m['id'])} — {escape(m['name'])}")
         lines.append("")
-    lines.append("Use with: /agent <name> --model <id> <prompt>")
-    for chunk in _split_message("\n".join(lines)):
-        await bot.send_message(chat_id=chat_id, text=chunk, parse_mode="Markdown")
+    lines.append("Use with: `/agent <name> --model <id> <prompt>`")
+    await send_markdown(bot, chat_id, "\n".join(lines))
 
 
 async def _app_base_url(bot: Bot) -> str:
@@ -476,15 +538,22 @@ def _command_label(command: str) -> str:
     return words[1] if words[0] == AGENT_CMD_PREFIX.strip() and len(words) > 1 else words[0]
 
 
+def _without_commands(reply: str) -> str:
+    """An agent's reply without the ```run blocks that become buttons."""
+    reply = RUN_BLOCK_RE.sub("", reply, count=MAX_RUN_BUTTONS)
+    # One that is still being written.
+    return re.sub(r"```run[ \t]*(\n(?!.*```).*)?\Z", "", reply, flags=re.DOTALL)
+
+
 async def _offer_commands(bot: Bot, chat_id: int, reply: str) -> None:
-    """Turn the ```run blocks in an agent's reply, where they show in full, into buttons."""
+    """Turn the ```run blocks in an agent's reply into buttons, each under the command it sends."""
     chat = telegram_chat.get(chat_id)
     for command in RUN_BLOCK_RE.findall(reply)[:MAX_RUN_BUTTONS]:
         command = command.strip()[:MAX_COMMAND_CHARS]
         label = _command_label(command)
         token = chat.add_command(command)
-        await _send_safe(
-            bot, chat_id, f"Next step: {label}",
+        await send_markdown(
+            bot, chat_id, f"**Next step: {escape(label)}**\n\n{quote(command)}",
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton(f"▶️ Start {label}", callback_data=f"{RUN_ACTION}:{token}"),
             ]]),
@@ -522,15 +591,11 @@ async def _handle_cmd_sync(bot: Bot, chat_id: int) -> None:
     try:
         result = await sync_agents_from_github()
         if result.get("synced"):
-            await bot.send_message(
-                chat_id=chat_id,
-                text=(
-                    f"✅ Sync complete from `{result['repo']}`\n\n"
-                    f"• {result['agents']} agent(s)\n"
-                    f"• {result['skills']} skill(s)"
-                ),
-                parse_mode="Markdown",
-            )
+            await send_markdown(bot, chat_id, (
+                f"✅ Sync complete from {code(result['repo'])}\n\n"
+                f"- {result['agents']} agent(s)\n"
+                f"- {result['skills']} skill(s)"
+            ))
         else:
             await bot.send_message(chat_id=chat_id, text=f"⚠️ {result.get('reason', 'Sync failed')}")
     except Exception as e:
@@ -625,7 +690,7 @@ async def _handle_cmd_cron(bot: Bot, chat_id: int, text: str, model_name: str | 
 
     schedule, agent_name, prompt, email, run_at, error = _parse_cron_command(text)
     if error:
-        await bot.send_message(chat_id=chat_id, text=f"⚠️ {error}")
+        await send_markdown(bot, chat_id, f"⚠️ {error}")
         return
 
     job = cron_store.add_job(
@@ -638,19 +703,15 @@ async def _handle_cmd_cron(bot: Bot, chat_id: int, text: str, model_name: str | 
         run_at=run_at,
     )
 
-    time_info = f"\n• Time: `{job.run_at}` UTC" if job.run_at else ""
-    email_info = f"\n• Email: {job.email}" if job.email else "\n• Email: _(none — Telegram only)_"
-    await bot.send_message(
-        chat_id=chat_id,
-        text=(
-            f"✅ Cron job created (ID: `{job.id}`)\n\n"
-            f"• Agent: `{job.agent_name}`\n"
-            f"• Schedule: `{job.schedule}`{time_info}{email_info}\n"
-            f"• Prompt: {job.prompt[:100]}{'...' if len(job.prompt) > 100 else ''}\n\n"
-            f"Use /crons to list jobs, /uncron {job.id} to delete."
-        ),
-        parse_mode="Markdown",
-    )
+    time_info = f"\n- Time: `{job.run_at}` UTC" if job.run_at else ""
+    email_info = f"\n- Email: {escape(job.email)}" if job.email else "\n- Email: *(none — Telegram only)*"
+    await send_markdown(bot, chat_id, (
+        f"✅ Cron job created (ID: `{job.id}`)\n\n"
+        f"- Agent: {code(job.agent_name)}\n"
+        f"- Schedule: `{job.schedule}`{time_info}{email_info}\n"
+        f"- Prompt: {escape(job.prompt[:100])}{'...' if len(job.prompt) > 100 else ''}\n\n"
+        f"Use /crons to list jobs, `/uncron {job.id}` to delete."
+    ))
 
 
 async def _handle_cmd_crons(bot: Bot, chat_id: int) -> None:
@@ -663,22 +724,22 @@ async def _handle_cmd_crons(bot: Bot, chat_id: int) -> None:
         await bot.send_message(chat_id=chat_id, text="No scheduled jobs. Create one with /cron.")
         return
 
-    lines = ["📋 *Your Scheduled Jobs:*\n"]
+    lines = ["📋 **Your scheduled jobs**\n"]
     for j in jobs:
         last = "never"
         if j.last_run:
             dt = datetime.datetime.fromtimestamp(j.last_run, tz=datetime.timezone.utc)
             last = dt.strftime("%Y-%m-%d %H:%M UTC")
         status = "✅" if j.enabled else "⏸"
-        email_line = f"   📧 {j.email} | " if j.email else "   "
+        email_line = f"📧 {escape(j.email)} | " if j.email else ""
         lines.append(
-            f"{status} `{j.id}` — `{j.agent_name}` ({j.schedule})\n"
-            f"{email_line}Last run: {last}\n"
-            f"   Prompt: {j.prompt[:60]}{'...' if len(j.prompt) > 60 else ''}"
+            f"- {status} `{j.id}` — {code(j.agent_name)} ({j.schedule})\n"
+            f"  {email_line}Last run: {last}\n"
+            f"  Prompt: {escape(j.prompt[:60])}{'...' if len(j.prompt) > 60 else ''}"
         )
 
-    lines.append(f"\nDelete with: /uncron <id>")
-    await bot.send_message(chat_id=chat_id, text="\n".join(lines), parse_mode="Markdown")
+    lines.append("\nDelete with: `/uncron <id>`")
+    await send_markdown(bot, chat_id, "\n".join(lines))
 
 
 async def _handle_cmd_uncron(bot: Bot, chat_id: int, text: str) -> None:
@@ -693,9 +754,9 @@ async def _handle_cmd_uncron(bot: Bot, chat_id: int, text: str) -> None:
     job_id = parts[1]
     removed = cron_store.remove_job(job_id, chat_id)
     if removed:
-        await bot.send_message(chat_id=chat_id, text=f"✅ Cron job `{job_id}` deleted.", parse_mode="Markdown")
+        await send_markdown(bot, chat_id, f"✅ Cron job {code(job_id)} deleted.")
     else:
-        await bot.send_message(chat_id=chat_id, text=f"⚠️ Job `{job_id}` not found. Use /crons to see your jobs.", parse_mode="Markdown")
+        await send_markdown(bot, chat_id, f"⚠️ Job {code(job_id)} not found. Use /crons to see your jobs.")
 
 
 # ========== Main message handler ==========
@@ -792,7 +853,7 @@ async def _handle_telegram_message_locked(update_data: dict, chat_id: int) -> No
         if text is None:
             await bot.send_message(chat_id=chat_id, text="❌ Could not transcribe voice message. Set AZURE_SPEECH_KEY for voice support.")
             return
-        await bot.send_message(chat_id=chat_id, text=f"🎤 _{text}_", parse_mode="Markdown")
+        await send_markdown(bot, chat_id, f"🎤 *{escape(text.strip())}*")
     elif message.photo or (message.document and message.document.mime_type and message.document.mime_type.startswith("image/")):
         # Handle image messages — download and reference in prompt
         image_path = await _save_telegram_image(bot, message)
@@ -969,26 +1030,25 @@ async def _handle_telegram_message_locked(update_data: dict, chat_id: int) -> No
         spoken_parts = []         # the agent's own words, for history
         last_edit_time = asyncio.get_event_loop().time()
 
-        # The response message we'll keep editing (created on first text)
-        response_msg = None
-        response_text = ""       # full text of current response message
-        TG_MSG_LIMIT = 4096
-        overflow_msgs = []       # any prior messages that overflowed
+        reply = _LiveReply(bot, chat_id)
+        shown = ""               # the reply as Markdown, with the tool events the user sees
+        after_tool = False
 
         # Build conversation history prefix
         history_text = chat.transcript()
 
         # Record user message in history
         chat.record("user", prompt)
+        styled_prompt = f"{prompt}\n\n{REPLY_STYLE}"
 
         if mode == "plan":
-            stream = copilot.run_plan_mode(prompt, agent_name, model_name=model_name, history=history_text)
+            stream = copilot.run_plan_mode(styled_prompt, agent_name, model_name=model_name, history=history_text)
         else:
             access = None
             if agent and "higgsfield/*" in agent.tools:
                 access = await _open_higgsfield(resources, bot, chat_id, replying=replying)
             stream = copilot.run_code_chat(
-                prompt, agent_name, model_name=model_name, history=history_text, higgsfield=access,
+                styled_prompt, agent_name, model_name=model_name, history=history_text, higgsfield=access,
             )
 
         logger.warning("Starting copilot stream (%s mode) for chat %s", mode, chat_id,
@@ -1009,82 +1069,40 @@ async def _handle_telegram_message_locked(update_data: dict, chat_id: int) -> No
                 # verbosity filter — dropping low-signal events is the single
                 # biggest reduction in Telegram message volume for long runs
                 # and the primary defense against "Flood control exceeded".
-                if _should_show_tool_event(tool_name):
-                    response_text += tool_line
-                else:
+                if not _should_show_tool_event(tool_name):
                     continue
+                shown += "\n" if after_tool else "\n\n"
+                shown += f"⚡ {escape(desc)}"
+                after_tool = True
             else:
                 # A new turn starts a new paragraph
                 if chunk.strip() == '---':
-                    if response_text:
-                        response_text = f"{response_text.rstrip()}\n\n"
+                    if not after_tool:
+                        shown = f"{shown.rstrip()}\n\n"
                     spoken_parts.append("\n\n")
                     continue
 
                 full_response_parts.append(chunk)
                 spoken_parts.append(chunk)
-                response_text += chunk
-
-            # If we'd exceed the Telegram limit, finalize current message
-            # and start a new one
-            if len(response_text) > TG_MSG_LIMIT - 100:
-                cleaned = _clean_output(response_text[:TG_MSG_LIMIT])
-                if response_msg and cleaned.strip():
-                    await _edit_safe(
-                        bot,
-                        chat_id,
-                        response_msg.message_id,
-                        cleaned[:TG_MSG_LIMIT],
-                    )
-                    overflow_msgs.append(response_msg)
-                # Start fresh message for the overflow
-                response_msg = None
-                response_text = response_text[TG_MSG_LIMIT:]
+                shown += f"\n\n{chunk}" if after_tool else chunk
+                after_tool = False
 
             now = asyncio.get_event_loop().time()
-            if now - last_edit_time >= EDIT_INTERVAL_SEC and response_text.strip():
-                cleaned = _clean_output(response_text)
-                if cleaned.strip():
-                    if response_msg is None:
-                        # Create the first response message (throttled + RetryAfter-safe).
-                        response_msg = await _send_safe(
-                            bot, chat_id, cleaned[:TG_MSG_LIMIT]
-                        )
-                    else:
-                        await _edit_safe(
-                            bot,
-                            chat_id,
-                            response_msg.message_id,
-                            cleaned[:TG_MSG_LIMIT],
-                        )
-                    last_edit_time = now
+            if now - last_edit_time >= EDIT_INTERVAL_SEC:
+                await reply.show(_without_commands(_clean_output(shown)), unfinished=True)
+                last_edit_time = now
 
         logger.warning("Copilot stream ended for chat %s", chat_id,
                        extra={"chat_id": chat_id})
 
-        # Final edit with complete remaining text
-        delivered = bool(overflow_msgs)
-        if response_text.strip():
-            cleaned = _clean_output(response_text)
-            if cleaned.strip():
-                delivered = True
-                for msg_chunk in _split_message(cleaned):
-                    if response_msg is None:
-                        response_msg = await _send_safe(
-                            bot, chat_id, msg_chunk
-                        )
-                    else:
-                        await _edit_safe(
-                            bot,
-                            chat_id,
-                            response_msg.message_id,
-                            msg_chunk,
-                        )
-                        # If there are more chunks after this, we need new messages
-                        response_msg = None
-
-        if not delivered:
-            await _send_safe(bot, chat_id, "_(No response from Copilot)_")
+        # Final version. Anything that fails is tried again; what is up to date is skipped.
+        visible = _without_commands(_clean_output(shown)).strip()
+        for _ in range(3):
+            if await reply.show(visible):
+                break
+            await asyncio.sleep(EDIT_INTERVAL_SEC)
+        if not visible and not RUN_BLOCK_RE.search(shown):
+            await _send_safe(bot, chat_id, "(No response from Copilot)")
 
         # Record assistant response in history
         full_response = _clean_output("".join(full_response_parts)).strip()
@@ -1132,31 +1150,15 @@ async def _handle_telegram_message_locked(update_data: dict, chat_id: int) -> No
 
         try:
             # Collect files from all output directories
-            generated = new_files
-            if generated:
-                display = generated[:15]
-                if app_base_url:
-                    file_list = "\n".join(
-                        f"• [{f}]({app_base_url}/api/files/content/{f})" for f in display
-                    )
-                else:
-                    file_list = "\n".join(f"• {f}" for f in display)
-                extra = f"\n  _...and {len(generated) - 15} more_" if len(generated) > 15 else ""
-                view_link = f"\n\n[Open File Explorer]({app_base_url})" if app_base_url else "\n\nView in the web app's File Explorer."
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text=f"📁 *{len(generated)} file(s) generated:*\n{file_list}{extra}{view_link}",
-                    parse_mode="Markdown",
-                    disable_web_page_preview=True,
-                )
-            else:
-                view_link = f" [Open File Explorer]({app_base_url})" if app_base_url else ""
-                await bot.send_message(
-                    chat_id=chat_id,
-                    text=f"📁 {len(new_files)} file(s) were generated.{view_link}",
-                    parse_mode="Markdown",
-                    disable_web_page_preview=True,
-                )
+            lines = [f"📁 **{len(new_files)} file(s) generated**\n"]
+            lines += [f"- {_file_link(app_base_url, f, f) if app_base_url else escape(f)}" for f in new_files[:15]]
+            if len(new_files) > 15:
+                lines.append(f"\n*...and {len(new_files) - 15} more*")
+            lines.append(
+                f"\n{link('Open File Explorer', app_base_url)}" if app_base_url
+                else "\nView in the web app's File Explorer."
+            )
+            await send_markdown(bot, chat_id, "\n".join(lines))
         except Exception:
             await bot.send_message(
                 chat_id=chat_id,
@@ -1350,28 +1352,6 @@ def _clean_output(text: str) -> str:
     result = "\n".join(cleaned).strip()
     result = re.sub(r'\n{3,}', '\n\n', result)
     return result
-
-
-def _split_message(text: str, max_len: int = 4096) -> list[str]:
-    """Split a long message into chunks that fit Telegram's limit."""
-    if len(text) <= max_len:
-        return [text]
-
-    chunks = []
-    while text:
-        if len(text) <= max_len:
-            chunks.append(text)
-            break
-
-        # Try to split at a newline near the limit
-        split_at = text.rfind("\n", 0, max_len)
-        if split_at == -1 or split_at < max_len // 2:
-            split_at = max_len
-
-        chunks.append(text[:split_at])
-        text = text[split_at:].lstrip("\n")
-
-    return chunks
 
 
 async def setup_webhook(webhook_url: str) -> dict:
