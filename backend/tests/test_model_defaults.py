@@ -91,6 +91,12 @@ class CliDefaultArgumentsTests(unittest.IsolatedAsyncioTestCase):
         self.assert_default_arguments(args)
         self.assertEqual(args[args.index("--agent") + 1], "test-agent")
 
+    async def test_headless_runs_disable_higgsfield(self):
+        for runner in (copilot.run_code_chat, copilot.run_plan_mode):
+            with self.subTest(runner=runner.__name__):
+                args = await self.collect(runner, agent_name="story-video-generator")
+                self.assertEqual(args[args.index("--disable-mcp-server") + 1], "higgsfield")
+
     async def test_explicit_model_override_still_wins(self):
         args = await self.collect(copilot.run_code_chat, model_name="gpt-6.1-sol")
         self.assertEqual(args[args.index("--model") + 1], "gpt-6.1-sol")

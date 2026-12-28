@@ -23,6 +23,16 @@ MAX_IDLE_SECONDS = 3600
 # Read-only tools for plan mode (no edit/shell/write)
 PLAN_MODE_TOOLS = ["read", "search", "web"]
 
+_HEADLESS_RUN_ARGS = (
+    "--output-format", "json",
+    "--allow-all",
+    # Higgsfield requires per-call confirmation that autopilot can't show.
+    "--disable-mcp-server", "higgsfield",
+    "--mode", "autopilot",
+    # Long agent runs can hit the CLI's default of five continuations.
+    "--max-autopilot-continues", "200",
+)
+
 # Marker prefix for tool events (not normal text — parsed by callers)
 TOOL_EVENT_PREFIX = "\x00TOOL:"
 
@@ -235,18 +245,7 @@ async def run_code_chat(prompt: str, agent_name: str | None = None, *, model_nam
         return
 
     model = model_name or settings.copilot_model
-    # `--max-autopilot-continues` defaults to 5 in the copilot CLI; without
-    # raising it, long agent runs (e.g. stocks-social-media iterating across
-    # several tickers) hit the cap and the CLI emits a clean `result` event
-    # mid-task around the 10-minute mark. 200 leaves ample headroom while
-    # still preventing a runaway loop.
-    args = [
-        copilot_path,
-        "--output-format", "json",
-        "--allow-all",
-        "--mode", "autopilot",
-        "--max-autopilot-continues", "200",
-    ]
+    args = [copilot_path, *_HEADLESS_RUN_ARGS]
     if agent_name:
         args.extend(["--agent", agent_name])
     args.extend(_resolve_model_args(model))
@@ -288,13 +287,7 @@ async def run_plan_mode(prompt: str, agent_name: str | None = None, *, model_nam
         return
 
     model = model_name or settings.copilot_model
-    args = [
-        copilot_path,
-        "--output-format", "json",
-        "--allow-all",
-        "--mode", "autopilot",
-        "--max-autopilot-continues", "200",
-    ]
+    args = [copilot_path, *_HEADLESS_RUN_ARGS]
     for tool in PLAN_MODE_TOOLS:
         args.extend(["--available-tools", tool])
     if agent_name:

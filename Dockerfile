@@ -3,6 +3,7 @@ FROM python:3.12-slim
 # Install system deps
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
+    ffmpeg \
     git \
     gnupg \
     libatomic1 \
@@ -82,8 +83,10 @@ RUN if [ -f /workspace/tools/card-generator/requirements.txt ]; then \
 
 # The children's book engine (storybook-creator agent) needs its locked npm
 # packages and the Chromium build its own Playwright version expects.
-# --ignore-scripts skips ffmpeg-static's download: narrated video export needs
-# macOS voices, so it never runs in this container.
+# Use system FFmpeg and ffprobe for story-video assembly with npm scripts disabled.
+# The separate locally narrated animation still needs macOS voices.
+ENV FFMPEG_BIN=/usr/bin/ffmpeg \
+    FFPROBE_BIN=/usr/bin/ffprobe
 RUN if [ -f /workspace/tools/childrens-books/package-lock.json ]; then \
         cd /workspace/tools/childrens-books && \
         npm ci --ignore-scripts --no-audit --no-fund && \

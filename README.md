@@ -81,14 +81,16 @@ The `storybook-creator` agent and `children-storybook` skill use the Little Stor
 /agent storybook-creator A gentle Ramayan story about Shabari for ages 1–2
 /storybook-creator Make printer files for where-is-ghanshyam
 /agent story-video Prepare a one-minute video kit for neelkanth-and-the-gentle-lion
+/agent story-video-generator Show the generation plan for neelkanth-and-the-gentle-lion
 /agent instagram-carousel Prepare the same book for Instagram
 ```
 
 - **Local:** install Node.js 22 or newer, then run `npm ci` once in `workspace/tools/childrens-books`.
-- **Azure:** `./update.sh` rebuilds the image with Node.js 22, the engine's packages and Chromium. One-minute story-video kits work in the container: text-free page PNGs, a script of at most 24 sentences/60 seconds preserving the moral, and scenes of at most ten images with separate covers. Higgsfield is not connected; nothing is uploaded or generated there. Locally animated, narrated MP4s still require macOS voices.
+- **Azure:** The image includes Node.js 22, Chromium and FFmpeg. It can prepare free video kits (text-free page PNGs, at most 24 sentences/60 seconds preserving the moral, and scenes of at most ten images with separate covers), show the generation plan, and assemble already downloaded clips and narration. The web app, Telegram, API and schedules cannot confirm paid calls, so their Copilot runs have Higgsfield disabled. Locally animated, narrated MP4s from `npm run video` still require macOS voices.
+- **Paid generation:** Open `workspace/` as a trusted folder in interactive VS Code, verify the `story-video-guard` hook, and authenticate the workspace's Higgsfield MCP server. Select `story-video-generator` for one book. It shows the plan and cost before spending, asks for confirmation on each paid call, and starts with a single cover-scene pilot. It uses Kling 4.0 Flash at 9:16, the book's pictures as references, and separate narration in the chosen voice. The assembled MP4 and review sheet are in `tools/childrens-books/dist/story-video-renders/<slug>/`.
 - **Book revisions:** every finished book needs `instagram.json` with exactly five relevant hashtags. Keep any `story-video.json` and exported packages in step with revised words, moral and pictures; use the canonical illustration and full-page review checklists.
-- **Refresh the engine** after committing changes in ChildrensBooks. This overwrites engine files and same-named books but keeps books created here:
-  `git -C ../ChildrensBooks archive HEAD | tar -x -C workspace/tools/childrens-books`
+- **Refresh the engine** by applying the ChildrensBooks diff since the last synced commit (currently `f07be0c`, in ChildrensBooks). This carries over removals without replacing books created here:
+  `git -C ../ChildrensBooks diff --binary f07be0c..HEAD | git -C workspace apply --directory=tools/childrens-books`
 
 ---
 
