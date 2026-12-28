@@ -21,8 +21,9 @@ class Settings(BaseSettings):
     cors_origins: list[str] = []
 
     # Copilot model (empty string = use CLI default)
-    copilot_model: str = "claude-opus-5.5-1m"
-    # Empty effort leaves the CLI's own setting untouched.
+    copilot_model: str = "hydrafusion-max"  # Copilot Fusion at max effort
+    # For models that take an effort; Copilot Fusion chooses its own. Empty
+    # leaves the CLI's own setting untouched.
     copilot_reasoning_effort: Literal["", "none", "minimal", "low", "medium", "high", "xhigh", "max"] = "high"
 
     # Auth toggle (disable for local dev)
@@ -70,10 +71,17 @@ class Settings(BaseSettings):
     # Run records retained in blob storage (oldest pruned first).
     max_run_records: int = 100
 
+    # Port this server listens on. Agent runs reach the Higgsfield gateway through it.
+    server_port: int = 8000
+    # How long (seconds) a paid Higgsfield request waits for Approve or Decline in Telegram.
+    approval_timeout: int = 1800
+
     # Logging
     log_level: str = "INFO"  # DEBUG, INFO, WARNING, ERROR
 
-    model_config = {"env_file": ".env", "env_file_encoding": "utf-8"}
+    # .env also holds keys that only agents' tools use. Rejecting those would stop
+    # the app and print their values in the error.
+    model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 
     @property
     def agents_path(self) -> str:

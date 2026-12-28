@@ -109,10 +109,9 @@ async def execute_job(job: cron_store.CronJob, run: run_store.RunRecord) -> run_
 
     from app.services import copilot
 
+    await blob_storage.wait_until_restored()
     workspace = Path(settings.workspace_dir)
-    before_files: set[str] = set()
-    if workspace.exists():
-        before_files = {str(f.relative_to(workspace)) for f in workspace.rglob("*") if f.is_file()}
+    before_files = {str(rel) for rel in blob_storage.iter_syncable_files(workspace)}
 
     chunks: list[str] = []
     error: str | None = None
@@ -129,7 +128,7 @@ async def execute_job(job: cron_store.CronJob, run: run_store.RunRecord) -> run_
     output = "".join(chunks).strip()
 
     try:
-        blob_storage.sync_workspace_to_storage()
+        await asyncio.to_thread(blob_storage.sync_workspace_to_storage)
     except Exception:
         logger.exception("Failed to sync workspace after cron job %s", job.id)
 
@@ -175,14 +174,8 @@ def _collect_generated_files(
     """
     report_links: list[tuple[str, str]] = []
     attachments: list[tuple[str, str | bytes]] = []
-    if not workspace.exists():
-        return report_links, attachments
-
-    after_files = {str(f.relative_to(workspace)) for f in workspace.rglob("*") if f.is_file()}
+    after_files = {str(rel) for rel in blob_storage.iter_syncable_files(workspace)}
     for rel_path in sorted(after_files - before_files):
-        if not blob_storage.is_syncable_path(rel_path):
-            continue
-
         url = blob_storage.get_blob_sas_url(rel_path)
         if url:
             report_links.append((rel_path, url))

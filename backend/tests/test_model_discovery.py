@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock, patch
 
 import httpx
 
+from app.config import Settings
 from app.services import copilot
 
 
@@ -27,6 +28,10 @@ def catalog_model(model_id, name=None, **overrides):
     return model
 
 
+# Added to every catalog, because the model API doesn't list them.
+FUSION = ["hydrafusion-max", "hydrafusion"]
+
+
 def model_ids(groups):
     return [model["id"] for group in groups for model in group["models"]]
 
@@ -34,28 +39,28 @@ def model_ids(groups):
 class FallbackModelsTests(unittest.TestCase):
     def test_current_models_are_included(self):
         current = {
-            "claude-opus-5.5", "claude-sonnet-5.5", "claude-haiku-5.5",
-            "claude-opus-4.8-fast", "claude-haiku-4.5", "claude-sonnet-5",
+            "hydrafusion-max", "hydrafusion",
+            "claude-opus-5.6", "claude-opus-5.6-1m", "claude-opus-5.5",
+            "claude-sonnet-5.6", "claude-sonnet-5.6-1m", "claude-sonnet-5.5",
+            "claude-sonnet-5", "claude-haiku-5.5", "gpt-6.3-astra",
             "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6.1-terra",
             "gpt-6-astra", "gpt-6-luna", "gpt-6-sol", "gpt-5.6-sol",
             "gpt-5.6-luna", "gpt-5.3-codex", "gemini-4-neon",
-            "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon",
-            "gemini-3.8-flash", "mai-code-2", "mai-code-2-flash",
-            "mai-code-1.1-flash", "grok-4.7", "grok-4.6", "kimi-k3", "auto",
+            "gemini-4-hydrogen", "gemini-4-carbon", "mai-code-2",
+            "mai-code-2-flash", "grok-4.7", "auto",
         }
         self.assertTrue(current.issubset(model_ids(copilot._DEFAULT_MODELS)))
 
     def test_retired_and_unavailable_models_are_not_advertised(self):
         retired = {
             "claude-opus-5", "claude-opus-5-1m", "claude-opus-4.8",
-            "claude-opus-4.8-1m", "gpt-5.6-terra", "gpt-5.5",
-            "gpt-5.4", "gpt-5.4-mini", "gpt-5-mini", "gemini-3.7-flash",
-            "grok-4.5",
-            "claude-opus-4.7", "claude-opus-4.7-1m", "claude-opus-4.6",
-            "claude-opus-4.5", "claude-sonnet-4.5", "claude-sonnet-4",
-            "gpt-5.2", "gpt-5.2-codex", "gpt-5.1", "gpt-5.1-codex",
-            "gpt-5.1-codex-max", "gpt-5.1-codex-mini", "gpt-4.1",
-            "gemini-3-pro-preview", "mai-code-1-flash",
+            "claude-opus-4.8-1m", "claude-opus-4.8-fast", "claude-haiku-4.5",
+            "gpt-5.6-terra", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini",
+            "gpt-5-mini", "gemini-4-argon", "gemini-3.8-flash",
+            "gemini-3.7-flash", "mai-code-1.1-flash", "mai-code-1-flash",
+            "grok-4.6", "kimi-k3", "claude-opus-4.7", "claude-opus-4.6",
+            "claude-sonnet-4.5", "claude-sonnet-4", "gpt-5.2", "gpt-5.1",
+            "gpt-4.1",
         }
         self.assertFalse(retired.intersection(model_ids(copilot._DEFAULT_MODELS)))
 
@@ -65,8 +70,10 @@ class FallbackModelsTests(unittest.TestCase):
             for model_id in model_ids(copilot._DEFAULT_MODELS)
         ))
 
-    def test_current_default_is_preserved(self):
-        self.assertIn("claude-opus-5.5-1m", model_ids(copilot._DEFAULT_MODELS))
+    def test_the_default_model_is_offered(self):
+        default = Settings.model_fields["copilot_model"].default
+        self.assertIn(default, model_ids(copilot._DEFAULT_MODELS))
+        self.assertIn(default, model_ids(copilot._group_catalog_models([catalog_model("gpt-6.2-sol")])))
 
     def test_long_context_aliases_use_real_cli_model_ids(self):
         for model_id in model_ids(copilot._DEFAULT_MODELS):
@@ -113,14 +120,14 @@ class CatalogGroupingTests(unittest.TestCase):
         groups = copilot._group_catalog_models(models)
         self.assertEqual(
             [group["group"] for group in groups],
-            ["Claude", "GPT", "Gemini", "Microsoft", "Grok", "Kimi", "Other", "Automatic"],
+            ["Copilot Fusion", "Claude", "GPT", "Gemini", "Microsoft", "Grok", "Kimi", "Other", "Automatic"],
         )
         self.assertEqual(model_ids(groups), [
-            "claude-opus-5.5", "claude-opus-5.5-1m",
+            *FUSION, "claude-opus-5.5", "claude-opus-5.5-1m",
             *[model["id"] for model in models[1:]], "auto",
         ])
 
-    def test_claude_and_gpt_are_first_regardless_of_catalog_order(self):
+    def test_fusion_claude_and_gpt_are_first_regardless_of_catalog_order(self):
         models = [
             catalog_model("gemini-4-neon"),
             catalog_model("gpt-6.2-sol"),
@@ -128,7 +135,7 @@ class CatalogGroupingTests(unittest.TestCase):
         ]
         self.assertEqual(
             [group["group"] for group in copilot._group_catalog_models(models)],
-            ["Claude", "GPT", "Gemini", "Automatic"],
+            ["Copilot Fusion", "Claude", "GPT", "Gemini", "Automatic"],
         )
 
     def test_hidden_disabled_and_non_agent_models_are_filtered(self):
@@ -141,7 +148,7 @@ class CatalogGroupingTests(unittest.TestCase):
             catalog_model("no-tools", capabilities={"type": "chat", "supports": {"tool_calls": False}}),
             catalog_model("missing-capabilities", capabilities=None),
         ]
-        self.assertEqual(model_ids(copilot._group_catalog_models(models)), ["gpt-6.1-sol", "auto"])
+        self.assertEqual(model_ids(copilot._group_catalog_models(models)), [*FUSION, "gpt-6.1-sol", "auto"])
 
     def test_filtered_empty_catalog_does_not_offer_auto(self):
         models = [
@@ -158,35 +165,35 @@ class CatalogGroupingTests(unittest.TestCase):
             catalog_model("internal-upper", "INTERNAL ONLY"),
             catalog_model("gpt-5.6-sol", "GPT-5.6 Sol"),
         ]
-        self.assertEqual(model_ids(copilot._group_catalog_models(models)), ["gpt-5.6-sol", "auto"])
+        self.assertEqual(model_ids(copilot._group_catalog_models(models)), [*FUSION, "gpt-5.6-sol", "auto"])
 
     def test_models_without_optional_policy_are_allowed(self):
         model = catalog_model("gpt-5.3-codex", "GPT-5.3-Codex")
         del model["policy"]
-        self.assertEqual(model_ids(copilot._group_catalog_models([model])), ["gpt-5.3-codex", "auto"])
+        self.assertEqual(model_ids(copilot._group_catalog_models([model])), [*FUSION, "gpt-5.3-codex", "auto"])
 
     def test_invalid_and_duplicate_entries_do_not_hide_valid_models(self):
         model = catalog_model("gpt-6.1-sol", "GPT-6.1 Sol")
         models = [None, "bad entry", {}, catalog_model(42), model, model.copy()]
-        self.assertEqual(model_ids(copilot._group_catalog_models(models)), ["gpt-6.1-sol", "auto"])
+        self.assertEqual(model_ids(copilot._group_catalog_models(models)), [*FUSION, "gpt-6.1-sol", "auto"])
 
     def test_long_context_alias_is_preserved_for_supported_base(self):
-        model = catalog_model("claude-opus-4.8-fast", "Claude Opus 4.8 (fast mode)")
+        model = catalog_model("claude-opus-5.6", "Claude Opus 5.6")
         model["capabilities"]["limits"] = {"max_context_window_tokens": 1000000}
         self.assertEqual(
             model_ids(copilot._group_catalog_models([model])),
-            ["claude-opus-4.8-fast", "claude-opus-4.8-fast-1m", "auto"],
+            [*FUSION, "claude-opus-5.6", "claude-opus-5.6-1m", "auto"],
         )
 
     def test_native_context_capacity_does_not_invent_an_unverified_claude_tier(self):
         model = catalog_model("claude-future", "Claude Future")
         model["capabilities"]["limits"] = {"max_context_window_tokens": 1000000}
-        self.assertEqual(model_ids(copilot._group_catalog_models([model])), ["claude-future", "auto"])
+        self.assertEqual(model_ids(copilot._group_catalog_models([model])), [*FUSION, "claude-future", "auto"])
 
     def test_native_large_context_does_not_invent_a_pricing_tier(self):
         model = catalog_model("gpt-6.1-sol", "GPT-6.1 Sol")
         model["capabilities"]["limits"] = {"max_context_window_tokens": 1050000}
-        self.assertEqual(model_ids(copilot._group_catalog_models([model])), ["gpt-6.1-sol", "auto"])
+        self.assertEqual(model_ids(copilot._group_catalog_models([model])), [*FUSION, "gpt-6.1-sol", "auto"])
 
 
 class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -208,7 +215,7 @@ class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
     async def test_discovery_uses_authenticated_catalog_not_an_llm_prompt(self):
         with patch.object(copilot, "run_code_chat") as chat, patch.object(copilot, "_find_cli") as find_cli:
             groups = await copilot.discover_models()
-        self.assertEqual(model_ids(groups), ["gpt-6.1-sol", "auto"])
+        self.assertEqual(model_ids(groups), [*FUSION, "gpt-6.1-sol", "auto"])
         chat.assert_not_called()
         find_cli.assert_not_called()
         args, kwargs = self.client.get.call_args
@@ -244,7 +251,7 @@ class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         self.client.get.return_value = self.response({"data": [catalog_model("claude-sonnet-5.5")]})
         self.assertEqual(
             model_ids(await copilot.discover_models()),
-            ["claude-sonnet-5.5", "claude-sonnet-5.5-1m", "auto"],
+            [*FUSION, "claude-sonnet-5.5", "claude-sonnet-5.5-1m", "auto"],
         )
         self.assertEqual(self.client.get.await_count, 2)
 
@@ -294,7 +301,7 @@ class ModelDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         await started.wait()
         release.set()
         results = await asyncio.gather(*tasks)
-        self.assertTrue(all(model_ids(groups) == ["gpt-6.1-sol", "auto"] for groups in results))
+        self.assertTrue(all(model_ids(groups) == [*FUSION, "gpt-6.1-sol", "auto"] for groups in results))
         self.client.get.assert_awaited_once()
 
     async def test_cancellation_is_not_swallowed(self):

@@ -5,12 +5,15 @@ import os
 import shutil
 import time
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
 from typing import AsyncIterator
 
 import httpx
 
 from app.config import settings
+from app.services import blob_storage
+from app.services.higgsfield_gateway import Run as HiggsfieldRun
 
 logger = logging.getLogger(__name__)
 
@@ -26,12 +29,18 @@ PLAN_MODE_TOOLS = ["read", "search", "web"]
 _HEADLESS_RUN_ARGS = (
     "--output-format", "json",
     "--allow-all",
-    # Higgsfield requires per-call confirmation that autopilot can't show.
-    "--disable-mcp-server", "higgsfield",
     "--mode", "autopilot",
     # Long agent runs can hit the CLI's default of five continuations.
     "--max-autopilot-continues", "200",
 )
+
+# Autopilot can't show the confirmation Higgsfield's paid calls need, so runs
+# connect to it only through the gateway, which asks in Telegram instead.
+_NO_HIGGSFIELD = ("--disable-mcp-server", "higgsfield")
+
+# The app's own credentials. Agents don't need them, and with the webhook
+# secret a misled agent could answer its own approval requests.
+_APP_ONLY_ENV = ("TELEGRAM_BOT_TOKEN", "TELEGRAM_WEBHOOK_SECRET", "CRON_SECRET")
 
 # Marker prefix for tool events (not normal text — parsed by callers)
 TOOL_EVENT_PREFIX = "\x00TOOL:"
@@ -204,6 +213,10 @@ def _prepend_history(prompt: str, history: str | None) -> str:
 _LONG_CONTEXT_SUFFIX = "-1m"
 _LONG_CONTEXT_TIER = "long_context"
 
+# Copilot Fusion picks a model per request. The CLI offers its tiers (such as
+# hydrafusion-max) only with --experimental and rejects an effort flag for them.
+_FUSION_PREFIX = "hydrafusion"
+
 
 def _resolve_model_args(model: str | None) -> list[str]:
     """Turn a (possibly suffixed) model id into CLI `--model`/`--context` args.
@@ -214,6 +227,8 @@ def _resolve_model_args(model: str | None) -> list[str]:
     """
     if not model:
         return []
+    if model.startswith(_FUSION_PREFIX):
+        return ["--model", model, "--experimental"]
     if model.endswith(_LONG_CONTEXT_SUFFIX):
         base = model[: -len(_LONG_CONTEXT_SUFFIX)]
         return ["--model", base, "--context", _LONG_CONTEXT_TIER]
@@ -223,18 +238,66 @@ def _resolve_model_args(model: str | None) -> list[str]:
 def _resolve_reasoning_args(model: str | None = None) -> list[str]:
     """Set effort explicitly so persisted CLI preferences cannot change the default."""
     effort = settings.copilot_reasoning_effort
-    if effort and model in {"claude-haiku-4.5", "auto"}:
+    if effort and model and (model in {"claude-haiku-4.5", "auto"} or model.startswith(_FUSION_PREFIX)):
         logger.info("Model %s has no configurable reasoning effort; omitting the effort flag", model)
         return []
     return ["--reasoning-effort", effort] if effort else []
 
 
-async def run_code_chat(prompt: str, agent_name: str | None = None, *, model_name: str | None = None, history: str | None = None) -> AsyncIterator[str]:
-    """Run a prompt via the standalone `copilot` CLI with structured JSONL output."""
+_experimental_runs = 0
+_settings_before: dict | None = None
+
+
+@contextmanager
+def _keep_experimental_setting(args: list[str]):
+    """`--experimental` also saves itself for every later run; put the setting back.
+
+    Runs overlap, so the first one notes the setting and the last one restores it.
+    """
+    global _experimental_runs, _settings_before
+    if "--experimental" not in args:
+        yield
+        return
+    path = Path(os.environ.get("COPILOT_HOME") or Path.home() / ".copilot") / "settings.json"
+
+    def read() -> dict | None:
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    if not _experimental_runs:
+        _settings_before = read()
+    _experimental_runs += 1
+    try:
+        yield
+    finally:
+        _experimental_runs -= 1
+        before, after = _settings_before or {}, None if _experimental_runs else read()
+        if after and after.get("experimental") != before.get("experimental"):
+            if "experimental" in before:
+                after["experimental"] = before["experimental"]
+            else:
+                del after["experimental"]
+            path.write_text(json.dumps(after, indent=2) + "\n", encoding="utf-8")
+
+
+async def run_code_chat(
+    prompt: str,
+    agent_name: str | None = None,
+    *,
+    model_name: str | None = None,
+    history: str | None = None,
+    higgsfield: HiggsfieldRun | None = None,
+) -> AsyncIterator[str]:
+    """Run a prompt via the standalone `copilot` CLI with structured JSONL output.
+
+    Pass ``higgsfield`` only for a run whose owner can approve paid requests.
+    """
+    await blob_storage.wait_until_restored()
     # Ensure data files are fresh from blob storage before the agent reads them
     try:
-        from app.services.blob_storage import restore_data_from_storage
-        restore_data_from_storage()
+        blob_storage.restore_data_from_storage()
     except Exception:
         logger.debug("Data restore from blob skipped", exc_info=True)
 
@@ -246,6 +309,10 @@ async def run_code_chat(prompt: str, agent_name: str | None = None, *, model_nam
 
     model = model_name or settings.copilot_model
     args = [copilot_path, *_HEADLESS_RUN_ARGS]
+    if higgsfield:
+        args.extend(["--additional-mcp-config", higgsfield.mcp_config()])
+    else:
+        args.extend(_NO_HIGGSFIELD)
     if agent_name:
         args.extend(["--agent", agent_name])
     args.extend(_resolve_model_args(model))
@@ -262,8 +329,9 @@ async def run_code_chat(prompt: str, agent_name: str | None = None, *, model_nam
     logger.info("Copilot process starting", extra={"agent_name": agent_name, "model": model, "reasoning_effort": reasoning_effort})
 
     try:
-        async for chunk in _run_jsonl_stream(args):
-            yield chunk
+        with _keep_experimental_setting(args):
+            async for chunk in _run_jsonl_stream(args):
+                yield chunk
     finally:
         duration_ms = round((time.time() - _active_processes.get(proc_id, {}).get("started", time.time())) * 1000)
         _active_processes.pop(proc_id, None)
@@ -275,6 +343,7 @@ async def run_code_chat(prompt: str, agent_name: str | None = None, *, model_nam
 
 async def run_plan_mode(prompt: str, agent_name: str | None = None, *, model_name: str | None = None, history: str | None = None) -> AsyncIterator[str]:
     """Run copilot in plan mode — read-only tools, no edits or shell commands."""
+    await blob_storage.wait_until_restored()
     prompt = _prepend_history(prompt, history)
     combined = (
         "You are in PLAN MODE. Analyze, research, and create a detailed plan. "
@@ -287,7 +356,7 @@ async def run_plan_mode(prompt: str, agent_name: str | None = None, *, model_nam
         return
 
     model = model_name or settings.copilot_model
-    args = [copilot_path, *_HEADLESS_RUN_ARGS]
+    args = [copilot_path, *_HEADLESS_RUN_ARGS, *_NO_HIGGSFIELD]
     for tool in PLAN_MODE_TOOLS:
         args.extend(["--available-tools", tool])
     if agent_name:
@@ -306,8 +375,9 @@ async def run_plan_mode(prompt: str, agent_name: str | None = None, *, model_nam
     logger.info("Copilot plan process starting", extra={"agent_name": agent_name, "model": model, "reasoning_effort": reasoning_effort})
 
     try:
-        async for chunk in _run_jsonl_stream(args):
-            yield chunk
+        with _keep_experimental_setting(args):
+            async for chunk in _run_jsonl_stream(args):
+                yield chunk
     finally:
         duration_ms = round((time.time() - _active_processes.get(proc_id, {}).get("started", time.time())) * 1000)
         _active_processes.pop(proc_id, None)
@@ -316,6 +386,14 @@ async def run_plan_mode(prompt: str, agent_name: str | None = None, *, model_nam
 
 
 # ========== Shared JSONL stream reader ==========
+
+def _agent_env() -> dict[str, str]:
+    env = {name: value for name, value in os.environ.items() if name not in _APP_ONLY_ENV}
+    # The gateway already runs the story-video guard, so the workspace's hook
+    # (which can only refuse in autopilot) steps aside.
+    env["OPENCOPILOT_GATEWAY"] = "1"
+    return env
+
 
 async def _run_jsonl_stream(args: list[str]) -> AsyncIterator[str]:
     """Run a copilot CLI process that outputs JSONL and yield text deltas."""
@@ -326,6 +404,7 @@ async def _run_jsonl_stream(args: list[str]) -> AsyncIterator[str]:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=settings.workspace_dir,
+            env=_agent_env(),
         )
     except FileNotFoundError:
         yield f"[Error]: '{args[0]}' not found in PATH."
@@ -346,8 +425,11 @@ async def _run_jsonl_stream(args: list[str]) -> AsyncIterator[str]:
     try:
         buffer = ""
         no_output_cycles = 0
-        max_no_output = MAX_IDLE_SECONDS // STDOUT_READ_TIMEOUT
+        # A paid request may wait quietly for the owner's tap.
+        max_no_output = max(MAX_IDLE_SECONDS, settings.approval_timeout + 600) // STDOUT_READ_TIMEOUT
         got_any_delta = False
+        wrote_since_tool = False
+        streamed_messages: set[str | None] = set()
 
         while True:
             try:
@@ -394,21 +476,45 @@ async def _run_jsonl_stream(args: list[str]) -> AsyncIterator[str]:
                     _safe_kill(process)
                     return
 
+                # Copilot Fusion can have one model replace another's draft. Text
+                # tagged `fusion` is final only with a commit id; the finished
+                # message then holds the chosen text.
+                data = event.get("data") or {}
+                fusion = data.get("fusion")
+
                 if event_type == "assistant.message_delta":
-                    delta = event.get("data", {}).get("deltaContent", "")
-                    if delta:
-                        got_any_delta = True
+                    delta = data.get("deltaContent", "")
+                    if delta and (not fusion or fusion.get("commitId")):
+                        got_any_delta = wrote_since_tool = True
                         delta_count += 1
+                        streamed_messages.add(data.get("messageId"))
                         _emit_log({"type": "text_delta", "content": delta})
                         yield delta
+
+                elif event_type == "assistant.message" and fusion and not event.get("agentId"):
+                    content = data.get("content")
+                    if content and data.get("messageId") not in streamed_messages:
+                        got_any_delta = wrote_since_tool = True
+                        _emit_log({"type": "text_delta", "content": content})
+                        yield content
 
                 elif event_type == "tool.execution_start":
                     tool_name = event.get("data", {}).get("toolName", "")
                     if tool_name:
                         tool_count += 1
+                        if tool_name != "task_complete":
+                            wrote_since_tool = False
                         desc = _summarize_tool_call(tool_name, event.get("data", {}).get("arguments", {}))
                         _emit_log({"type": "tool_start", "tool": tool_name, "description": desc})
                         yield f"{TOOL_EVENT_PREFIX}{tool_name}|{desc}\n"
+
+                elif event_type == "session.task_complete":
+                    # Some models put their whole answer here instead of writing it.
+                    summary = str(event.get("data", {}).get("summary") or "").strip()
+                    if summary and not wrote_since_tool:
+                        got_any_delta = wrote_since_tool = True
+                        _emit_log({"type": "text_delta", "content": summary})
+                        yield f"\n{summary}"
 
                 elif event_type == "assistant.turn_start":
                     turn_id = event.get("data", {}).get("turnId", "0")
@@ -558,25 +664,34 @@ def get_mcp_servers() -> list[dict]:
 # ========== Model discovery ==========
 
 # Public fallback catalog verified against the Copilot CLI, model API and
-# supported model documentation on 2026-11-29. Account policies may narrow it.
+# supported model documentation on 2026-12-27. Account policies may narrow it.
 # https://docs.github.com/en/copilot/reference/ai-models/supported-models
 _AUTO_MODEL = {"id": "auto", "name": "Auto"}
 
+# The CLI runs these, but the model API doesn't list them.
+_FUSION_MODELS = [
+    {"id": "hydrafusion-max", "name": "Copilot Fusion (Max effort)"},
+    {"id": "hydrafusion", "name": "Copilot Fusion (Standard effort)"},
+]
+
 _DEFAULT_MODELS = [
+    {"group": "Copilot Fusion", "models": _FUSION_MODELS},
     {"group": "Claude", "models": [
+        {"id": "claude-opus-5.6", "name": "Claude Opus 5.6"},
+        {"id": "claude-opus-5.6-1m", "name": "Claude Opus 5.6 (1M context)"},
         {"id": "claude-opus-5.5", "name": "Claude Opus 5.5"},
         {"id": "claude-opus-5.5-1m", "name": "Claude Opus 5.5 (1M context)"},
-        {"id": "claude-opus-4.8-fast", "name": "Claude Opus 4.8 (fast mode, preview)"},
-        {"id": "claude-opus-4.8-fast-1m", "name": "Claude Opus 4.8 (fast mode, preview, 1M context)"},
+        {"id": "claude-sonnet-5.6", "name": "Claude Sonnet 5.6"},
+        {"id": "claude-sonnet-5.6-1m", "name": "Claude Sonnet 5.6 (1M context)"},
         {"id": "claude-sonnet-5.5", "name": "Claude Sonnet 5.5"},
         {"id": "claude-sonnet-5.5-1m", "name": "Claude Sonnet 5.5 (1M context)"},
         {"id": "claude-sonnet-5", "name": "Claude Sonnet 5"},
         {"id": "claude-sonnet-5-1m", "name": "Claude Sonnet 5 (1M context)"},
         {"id": "claude-haiku-5.5", "name": "Claude Haiku 5.5"},
         {"id": "claude-haiku-5.5-1m", "name": "Claude Haiku 5.5 (1M context)"},
-        {"id": "claude-haiku-4.5", "name": "Claude Haiku 4.5"},
     ]},
     {"group": "GPT", "models": [
+        {"id": "gpt-6.3-astra", "name": "GPT-6.3 Astra"},
         {"id": "gpt-6.2-sol", "name": "GPT-6.2 Sol"},
         {"id": "gpt-6.2-astra", "name": "GPT-6.2 Astra"},
         {"id": "gpt-6.1-sol", "name": "GPT-6.1 Sol"},
@@ -592,20 +707,13 @@ _DEFAULT_MODELS = [
         {"id": "gemini-4-neon", "name": "Gemini 4 Neon"},
         {"id": "gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"},
         {"id": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
-        {"id": "gemini-4-argon", "name": "Gemini 4 Argon"},
-        {"id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash"},
     ]},
     {"group": "Microsoft", "models": [
         {"id": "mai-code-2", "name": "MAI Code 2"},
         {"id": "mai-code-2-flash", "name": "MAI Code 2 Flash"},
-        {"id": "mai-code-1.1-flash", "name": "MAI-Code-1.1-Flash"},
     ]},
     {"group": "Grok", "models": [
         {"id": "grok-4.7", "name": "Grok 4.7"},
-        {"id": "grok-4.6", "name": "Grok 4.6"},
-    ]},
-    {"group": "Kimi", "models": [
-        {"id": "kimi-k3", "name": "Kimi K3"},
     ]},
     {"group": "Automatic", "models": [_AUTO_MODEL]},
 ]
@@ -641,6 +749,7 @@ def _group_catalog_models(models: list) -> list[dict]:
     groups: dict[str, list[dict]] = {}
     seen: set[str] = set()
     providers = (
+        (_FUSION_PREFIX, "Copilot Fusion"),
         ("claude-", "Claude"), ("gpt-", "GPT"), ("gemini-", "Gemini"),
         ("mai-", "Microsoft"), ("grok-", "Grok"), ("kimi-", "Kimi"),
     )
@@ -683,8 +792,9 @@ def _group_catalog_models(models: list) -> list[dict]:
             groups[group].append(dict(alias))
             seen.add(alias["id"])
 
-    if groups and "auto" not in seen:
-        groups["Automatic"] = [dict(_AUTO_MODEL)]
+    if groups:
+        for group, unlisted in (("Copilot Fusion", _FUSION_MODELS), ("Automatic", [_AUTO_MODEL])):
+            groups.setdefault(group, []).extend(dict(model) for model in unlisted if model["id"] not in seen)
     ordered_groups = [group for _, group in providers if group in groups]
     ordered_groups.extend(
         group for group in groups if group not in ordered_groups and group != "Automatic"

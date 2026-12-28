@@ -8,6 +8,10 @@ venv/
 .DS_Store
 backend/.venv/
 backend/.env
+**/.env
 workspace/.storage/
+workspace/private/
+workspace/sessions/
 **/node_modules/
 workspace/tools/childrens-books/dist/
+workspace/tools/childrens-books/storefront/dist/

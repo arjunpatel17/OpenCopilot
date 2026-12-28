@@ -3,12 +3,16 @@ import logging
 import re
 import time
 import httpx
-from collections import deque
+from contextlib import AsyncExitStack
+from functools import partial
 from pathlib import Path
-from telegram import Update, Bot
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, Bot
 from telegram.constants import ChatAction
 from telegram.error import RetryAfter, TimedOut, NetworkError
-from app.services import copilot
+from app.models.agent import AgentDetail
+from app.services import (
+    agent_parser, copilot, higgsfield, higgsfield_gateway, replica_lease, telegram_approvals, telegram_chat,
+)
 from app.services.copilot import TOOL_EVENT_PREFIX
 from app.config import settings
 
@@ -17,6 +21,22 @@ logger.setLevel(logging.DEBUG)
 
 AGENT_CMD_PREFIX = "/agent "
 MODEL_FLAG_RE = re.compile(r'--model\s+(\S+)')
+
+# An agent offers a next command as a ```run block; the bot turns it into a button.
+RUN_BLOCK_RE = re.compile(r"```run[ \t]*\n(/.+?)\n?```", re.DOTALL)
+RUN_ACTION = "run"
+MAX_RUN_BUTTONS = 3
+MAX_COMMAND_CHARS = 3500
+
+# Files an agent leaves in output/<collection>/<item>/review/ are sent into the
+# chat, so pictures and clips can be judged before anything more is paid for.
+REVIEW_GLOB = "*/*/review/*"
+REVIEW_SENDERS = {
+    ".jpg": "photo", ".jpeg": "photo", ".png": "photo", ".mp4": "video", ".mp3": "audio", ".m4a": "audio",
+}
+MAX_REVIEW_FILES = 10
+MAX_PHOTO_BYTES = 10 * 1024 * 1024
+MAX_UPLOAD_BYTES = 50 * 1024 * 1024
 
 # ---------------------------------------------------------------------------
 #  Telegram flood-control protection
@@ -42,6 +62,8 @@ _chat_last_send_ts: dict[int, float] = {}
 # 0.5s gap keeps us well under Telegram's ~1 msg/sec sustained limit while
 # still feeling responsive to the user.
 _MIN_SEND_GAP_SEC = 0.5
+# Seconds between edits of the message being streamed.
+EDIT_INTERVAL_SEC = 2
 # Cap retries so a persistently-throttled chat doesn't queue forever.
 _MAX_RETRY_WAIT_SEC = 60
 
@@ -176,56 +198,12 @@ def _get_chat_lock(chat_id: int) -> asyncio.Lock:
     return _chat_locks[chat_id]
 
 
-# ========== Chat history (in-memory, per Telegram chat_id) ==========
-
-MAX_HISTORY_TURNS = 10           # max user+assistant pairs to keep
-MAX_HISTORY_CHARS = 4000         # hard cap on total history text length
-
-# chat_id -> deque of (role, text) tuples
-_chat_histories: dict[int, deque] = {}
-
-
-def _get_history(chat_id: int) -> deque:
-    if chat_id not in _chat_histories:
-        _chat_histories[chat_id] = deque(maxlen=MAX_HISTORY_TURNS * 2)
-    return _chat_histories[chat_id]
-
-
-def _record_message(chat_id: int, role: str, text: str) -> None:
-    """Append a message to the history for a Telegram chat."""
-    _get_history(chat_id).append((role, text))
-
-
-def _clear_history(chat_id: int) -> None:
-    _chat_histories.pop(chat_id, None)
-
-
-def _format_history(chat_id: int) -> str:
-    """Build a conversation transcript from recent history."""
-    history = _get_history(chat_id)
-    if not history:
-        return ""
-    lines: list[str] = []
-    total = 0
-    # Walk backwards to respect the char cap, then reverse
-    selected: list[tuple[str, str]] = []
-    for role, text in reversed(history):
-        entry_len = len(text) + 20  # role label overhead
-        if total + entry_len > MAX_HISTORY_CHARS:
-            break
-        selected.append((role, text))
-        total += entry_len
-    selected.reverse()
-    for role, text in selected:
-        label = "User" if role == "user" else "Assistant"
-        lines.append(f"{label}: {text}")
-    return "\n".join(lines)
-
-
 def _is_user_allowed(username: str | None) -> bool:
     if not settings.telegram_allowed_users:
         return True
-    return username in settings.telegram_allowed_users
+    # Telegram usernames ignore letter case.
+    allowed = {name.lstrip("@").lower() for name in settings.telegram_allowed_users}
+    return (username or "").lower() in allowed
 
 
 async def _send_typing_loop(bot: Bot, chat_id: int, stop_event: asyncio.Event):
@@ -263,6 +241,7 @@ HELP_TEXT = (
     "`/mcps` — List MCP servers\n"
     "`/files` — List workspace files\n"
     "`/version` — Show CLI version\n"
+    "`/higgsfield` — Connect Higgsfield for pictures and videos\n"
     "`/clear` — Clear conversation history\n"
     "`/help` — Show this help\n\n"
     "*CLI pass\\-through:*\n"
@@ -412,6 +391,129 @@ async def _handle_cmd_models(bot: Bot, chat_id: int) -> None:
     lines.append("Use with: /agent <name> --model <id> <prompt>")
     for chunk in _split_message("\n".join(lines)):
         await bot.send_message(chat_id=chat_id, text=chunk, parse_mode="Markdown")
+
+
+async def _app_base_url(bot: Bot) -> str:
+    """This app's public address, from the webhook Telegram uses."""
+    info = await bot.get_webhook_info()
+    return (info.url or "").removesuffix("/api/telegram/webhook")
+
+
+async def _handle_cmd_higgsfield(bot: Bot, chat_id: int, text: str) -> None:
+    """Connect, check or disconnect the owner's Higgsfield account."""
+    missing = telegram_approvals.missing_setup()
+    if missing:
+        await bot.send_message(chat_id=chat_id, text=(
+            f"🔒 Lock this bot to your account first: {missing} isn't set, so other people could approve "
+            "spending. Run ./setup-telegram.sh, then try again."
+        ))
+        return
+    if text.split()[1:2] == ["disconnect"]:
+        higgsfield.disconnect()
+        await bot.send_message(chat_id=chat_id, text="Higgsfield is disconnected.")
+        return
+    try:
+        if higgsfield.is_connected():
+            await announce_higgsfield(chat_id)
+            return
+        url = await higgsfield.begin_sign_in(await _app_base_url(bot), chat_id)
+    except (higgsfield.HiggsfieldError, httpx.HTTPError) as exc:
+        logger.warning("Higgsfield sign-in couldn't start: %s", exc or type(exc).__name__)
+        await bot.send_message(chat_id=chat_id, text=f"❌ Higgsfield sign-in couldn't start: {exc or type(exc).__name__}")
+        return
+    await bot.send_message(
+        chat_id=chat_id,
+        text=(
+            "Sign in to Higgsfield so agents can make pictures and videos with your credits. "
+            "I'll still ask you to approve every paid request. The link works for 10 minutes."
+        ),
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Sign in to Higgsfield", url=url)]]),
+    )
+
+
+async def announce_higgsfield(chat_id: int) -> None:
+    """Tell the owner that Higgsfield works, by showing the balance (a free call)."""
+    bot = Bot(settings.telegram_bot_token)
+    session = higgsfield.McpSession()
+    try:
+        reply = await session.request("tools/call", {"name": "balance", "arguments": {}})
+        balance = higgsfield_gateway.result_text(reply.get("result"))[:400]
+        text = f"✅ Higgsfield is connected.\n{balance}\n\nDisconnect with /higgsfield disconnect."
+    except higgsfield.NotConnected as exc:
+        text = f"⚠️ {exc}"
+    except (higgsfield.HiggsfieldError, httpx.HTTPError) as exc:
+        text = f"⚠️ Signed in, but Higgsfield didn't answer: {exc or type(exc).__name__}"
+    finally:
+        await session.close()
+    await bot.send_message(chat_id=chat_id, text=text)
+
+
+def _load_agent(name: str) -> AgentDetail | None:
+    agents_dir = Path(settings.agents_path)
+    path = agents_dir / f"{name}.agent.md"
+    if path.parent != agents_dir or not path.exists():
+        return None
+    return agent_parser.load_agent(path)
+
+
+async def _open_higgsfield(
+    resources: AsyncExitStack, bot: Bot, chat_id: int, *, replying: bool,
+) -> higgsfield_gateway.Run | None:
+    """Give a run access to Higgsfield, with every paid request asked in this chat."""
+    if telegram_approvals.missing_setup() or not higgsfield.is_connected():
+        await bot.send_message(chat_id=chat_id, text=(
+            "ℹ️ Higgsfield isn't connected, so this run can plan but not make pictures, voices or videos. "
+            "Send /higgsfield to connect it."
+        ))
+        return None
+    return await resources.enter_async_context(
+        higgsfield_gateway.open_run(ask=partial(telegram_approvals.ask, bot, chat_id), replying=replying)
+    )
+
+
+def _command_label(command: str) -> str:
+    words = command.split()
+    return words[1] if words[0] == AGENT_CMD_PREFIX.strip() and len(words) > 1 else words[0]
+
+
+async def _offer_commands(bot: Bot, chat_id: int, reply: str) -> None:
+    """Turn the ```run blocks in an agent's reply, where they show in full, into buttons."""
+    chat = telegram_chat.get(chat_id)
+    for command in RUN_BLOCK_RE.findall(reply)[:MAX_RUN_BUTTONS]:
+        command = command.strip()[:MAX_COMMAND_CHARS]
+        label = _command_label(command)
+        token = chat.add_command(command)
+        await _send_safe(
+            bot, chat_id, f"Next step: {label}",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton(f"▶️ Start {label}", callback_data=f"{RUN_ACTION}:{token}"),
+            ]]),
+        )
+
+
+async def _send_review_files(bot: Bot, chat_id: int, since: float) -> None:
+    """Send the pictures and clips this run left for review."""
+    root = Path(settings.workspace_dir) / "output"
+    files = sorted(
+        path for path in root.glob(REVIEW_GLOB)
+        if path.suffix.lower() in REVIEW_SENDERS and path.stat().st_mtime >= since
+    )
+    for path in files[:MAX_REVIEW_FILES]:
+        size = path.stat().st_size
+        kind = REVIEW_SENDERS[path.suffix.lower()]
+        if kind == "photo" and size > MAX_PHOTO_BYTES:
+            kind = "document"
+        if size > MAX_UPLOAD_BYTES:
+            logger.info("Not sending %s to Telegram: %d bytes is over its limit", path.name, size)
+            continue
+        try:
+            with path.open("rb") as content:
+                await getattr(bot, f"send_{kind}")(
+                    chat_id=chat_id, caption=f"{path.parent.parent.name}: {path.name}", write_timeout=120,
+                    **{kind: content},
+                )
+        except Exception:
+            logger.exception("Couldn't send %s to chat %s", path.name, chat_id)
 
 
 async def _handle_cmd_sync(bot: Bot, chat_id: int) -> None:
@@ -607,9 +709,49 @@ async def handle_telegram_message(update_data: dict) -> None:
                          extra={"chat_id": update_data.get("message", {}).get("chat", {}).get("id")})
 
 
+async def _handle_tap(update: Update) -> None:
+    """A tap on one of the bot's buttons.
+
+    Handled outside the chat lock: the run waiting for an approval holds it.
+    """
+    query = update.callback_query
+    bot = Bot(settings.telegram_bot_token)
+    if not query.message or not _is_user_allowed(query.from_user.username):
+        await bot.answer_callback_query(query.id, text="You are not authorized to use this bot.")
+        return
+    chat_id = query.message.chat.id
+    action, _, token = (query.data or "").partition(":")
+    if action in (telegram_approvals.APPROVE, telegram_approvals.DECLINE):
+        await bot.answer_callback_query(query.id, text=telegram_approvals.answer(action, token, chat_id))
+        return
+    chat = telegram_chat.get(chat_id)
+    command = chat.commands.pop(token, None) if action == RUN_ACTION else None
+    if command is None:
+        await bot.answer_callback_query(query.id, text="This button has already been used or has expired.")
+        return
+    # A new session: an earlier step's "yes" must not read as approval of this one.
+    chat.history.clear()
+    telegram_chat.save(chat_id)
+    await bot.answer_callback_query(query.id, text="Starting")
+    await _edit_safe(bot, chat_id, query.message.message_id, f"▶️ Started {_command_label(command)}")
+    await _handle_telegram_message_inner({
+        "update_id": update.update_id,
+        "message": {
+            "message_id": query.message.message_id,
+            "date": int(time.time()),
+            "chat": query.message.chat.to_dict(),
+            "from": query.from_user.to_dict(),
+            "text": command,
+        },
+    })
+
+
 async def _handle_telegram_message_inner(update_data: dict) -> None:
     update = Update.de_json(update_data, Bot(settings.telegram_bot_token))
 
+    if update and update.callback_query:
+        await _handle_tap(update)
+        return
     if not update or not update.message:
         return
 
@@ -705,7 +847,7 @@ async def _handle_telegram_message_locked(update_data: dict, chat_id: int) -> No
         await _handle_cmd_help(bot, chat_id)
         return
     if cmd == "/clear":
-        _clear_history(chat_id)
+        telegram_chat.clear(chat_id)
         await bot.send_message(chat_id=chat_id, text="🗑 Chat history cleared.")
         return
     if cmd == "/agents":
@@ -723,6 +865,9 @@ async def _handle_telegram_message_locked(update_data: dict, chat_id: int) -> No
     if cmd == "/version":
         await _handle_cmd_version(bot, chat_id)
         return
+    if cmd == "/higgsfield":
+        await _handle_cmd_higgsfield(bot, chat_id, text)
+        return
     if cmd == "/models":
         await _handle_cmd_models(bot, chat_id)
         return
@@ -736,6 +881,8 @@ async def _handle_telegram_message_locked(update_data: dict, chat_id: int) -> No
         return
 
     # Determine mode & parse prompt
+    chat = telegram_chat.get(chat_id)
+    replying = False
     agent_name = None
     prompt = text
     mode = "agent"  # default: full agent mode
@@ -780,32 +927,47 @@ async def _handle_telegram_message_locked(update_data: dict, chat_id: int) -> No
         agent_name = parts[0]
         prompt = parts[1] if len(parts) > 1 else ""
 
+    elif chat.agent:
+        # A plain reply, such as "yes, make them", goes back to the agent that asked.
+        replying = True
+        agent_name = chat.agent
+        model_name = model_name or chat.model
+        await bot.send_message(chat_id=chat_id, text=f"↩️ Continuing with {agent_name}. Send /clear to start fresh.")
+
     if not prompt:
         await bot.send_message(chat_id=chat_id, text="Please provide a message or prompt.")
         return
+
+    agent = _load_agent(agent_name) if agent_name else None
+    if mode == "agent" and agent_name:
+        chat.agent, chat.model = (agent_name, model_name) if agent and agent.continues_in_chat else (None, None)
 
     # Keep typing indicator alive while processing
     stop_typing = asyncio.Event()
     typing_task = asyncio.create_task(_send_typing_loop(bot, chat_id, stop_typing))
 
-    # This runs in a background task, so no open HTTP request keeps the replica
-    # alive. Without a lease, KEDA scales to zero and kills the run mid-stream.
-    from app.services import replica_lease
-    lease = await replica_lease.acquire(f"telegram:{chat_id}")
-
     # Ensure workspace directories exist
     copilot.ensure_workspace_dirs()
 
     # Snapshot existing workspace files before the run
+    from app.services import blob_storage
+    await blob_storage.wait_until_restored()
     existing_files = _snapshot_workspace_files()
+    started = time.time()
 
     full_response = ""
+    spoken = ""
+    resources = AsyncExitStack()
 
     # Stream output from Copilot — edit a single message in-place
     try:
-        full_response_parts = []  # accumulate all text for history
+        # This runs in a background task, so no open HTTP request keeps the replica
+        # alive. Without a lease, KEDA scales to zero and kills the run mid-stream.
+        await resources.enter_async_context(replica_lease.hold(f"telegram:{chat_id}"))
+
+        full_response_parts = []  # everything, tool events included
+        spoken_parts = []         # the agent's own words, for history
         last_edit_time = asyncio.get_event_loop().time()
-        edit_interval = 2  # seconds between edits (avoid Telegram rate limits)
 
         # The response message we'll keep editing (created on first text)
         response_msg = None
@@ -814,15 +976,20 @@ async def _handle_telegram_message_locked(update_data: dict, chat_id: int) -> No
         overflow_msgs = []       # any prior messages that overflowed
 
         # Build conversation history prefix
-        history_text = _format_history(chat_id)
+        history_text = chat.transcript()
 
         # Record user message in history
-        _record_message(chat_id, "user", prompt)
+        chat.record("user", prompt)
 
         if mode == "plan":
             stream = copilot.run_plan_mode(prompt, agent_name, model_name=model_name, history=history_text)
         else:
-            stream = copilot.run_code_chat(prompt, agent_name, model_name=model_name, history=history_text)
+            access = None
+            if agent and "higgsfield/*" in agent.tools:
+                access = await _open_higgsfield(resources, bot, chat_id, replying=replying)
+            stream = copilot.run_code_chat(
+                prompt, agent_name, model_name=model_name, history=history_text, higgsfield=access,
+            )
 
         logger.warning("Starting copilot stream (%s mode) for chat %s", mode, chat_id,
                        extra={"chat_id": chat_id, "agent_name": agent_name, "model": model_name})
@@ -847,11 +1014,15 @@ async def _handle_telegram_message_locked(update_data: dict, chat_id: int) -> No
                 else:
                     continue
             else:
-                # Skip bare turn separators
+                # A new turn starts a new paragraph
                 if chunk.strip() == '---':
+                    if response_text:
+                        response_text = f"{response_text.rstrip()}\n\n"
+                    spoken_parts.append("\n\n")
                     continue
 
                 full_response_parts.append(chunk)
+                spoken_parts.append(chunk)
                 response_text += chunk
 
             # If we'd exceed the Telegram limit, finalize current message
@@ -871,7 +1042,7 @@ async def _handle_telegram_message_locked(update_data: dict, chat_id: int) -> No
                 response_text = response_text[TG_MSG_LIMIT:]
 
             now = asyncio.get_event_loop().time()
-            if now - last_edit_time >= edit_interval and response_text.strip():
+            if now - last_edit_time >= EDIT_INTERVAL_SEC and response_text.strip():
                 cleaned = _clean_output(response_text)
                 if cleaned.strip():
                     if response_msg is None:
@@ -892,9 +1063,11 @@ async def _handle_telegram_message_locked(update_data: dict, chat_id: int) -> No
                        extra={"chat_id": chat_id})
 
         # Final edit with complete remaining text
+        delivered = bool(overflow_msgs)
         if response_text.strip():
             cleaned = _clean_output(response_text)
             if cleaned.strip():
+                delivered = True
                 for msg_chunk in _split_message(cleaned):
                     if response_msg is None:
                         response_msg = await _send_safe(
@@ -910,13 +1083,14 @@ async def _handle_telegram_message_locked(update_data: dict, chat_id: int) -> No
                         # If there are more chunks after this, we need new messages
                         response_msg = None
 
-        if response_msg is None and not overflow_msgs:
+        if not delivered:
             await _send_safe(bot, chat_id, "_(No response from Copilot)_")
 
         # Record assistant response in history
         full_response = _clean_output("".join(full_response_parts)).strip()
-        if full_response:
-            _record_message(chat_id, "assistant", full_response[:2000])
+        spoken = _clean_output("".join(spoken_parts))
+        if spoken:
+            chat.record("assistant", spoken)
 
     except Exception as e:
         logger.exception("Copilot execution failed for chat %s", chat_id,
@@ -925,11 +1099,14 @@ async def _handle_telegram_message_locked(update_data: dict, chat_id: int) -> No
     finally:
         stop_typing.set()
         typing_task.cancel()
-        await replica_lease.release(lease)
+        await resources.aclose()
+
+    await _send_review_files(bot, chat_id, started)
+    await _offer_commands(bot, chat_id, spoken)
+    telegram_chat.save(chat_id)
 
     # Sync any files created by copilot to blob storage
-    from app.services import blob_storage
-    blob_storage.sync_workspace_to_storage()
+    await asyncio.to_thread(blob_storage.sync_workspace_to_storage)
 
     # Determine which files are new (not in the pre-run snapshot)
     current_files = _snapshot_workspace_files()
@@ -1047,20 +1224,10 @@ def _snapshot_workspace_files() -> set[str]:
     workspace = Path(settings.workspace_dir)
     if not workspace.exists():
         return set()
-    files = set()
-    for fp in workspace.rglob("*"):
-        if not fp.is_file():
-            continue
-        rel = fp.relative_to(workspace)
-        parts = rel.parts
-        if any((p.startswith(".") and p != ".github") or p == "__pycache__" for p in parts):
-            continue
-        if parts[0] == "sessions":
-            continue
-        if not blob_storage.is_syncable_path(str(rel)):
-            continue
-        files.add(str(rel))
-    return files
+    return {
+        str(rel) for rel in blob_storage.iter_syncable_files(workspace)
+        if rel.parts[0] != ".copilot"
+    }
 
 
 def _collect_files(nodes, prefix: str, result: list, depth: int = 0):

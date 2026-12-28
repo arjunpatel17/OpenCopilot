@@ -15,7 +15,9 @@ AGENT_QUEUE="agent-runs"
 # Copilot LLM model used for agent runs. Must be a model available to the
 # Copilot CLI for the GH_TOKEN account (see https://api.githubcopilot.com/models).
 # Avoid "-internal" variants — those are gated to GitHub employees only.
-COPILOT_MODEL="claude-opus-5.5-1m"
+# hydrafusion-max is Copilot Fusion at max effort, which that list omits. Fusion
+# chooses its own reasoning effort; the setting below is for the other models.
+COPILOT_MODEL="hydrafusion-max"
 COPILOT_REASONING_EFFORT="high"
 
 # Auto-detect ACR name from the running container app
@@ -55,12 +57,15 @@ echo ">>> Step 2/3: Updating container app..."
 # *after* successfully creating the revision (looks like an internal retry
 # in the CLI colliding with its own first attempt). Verify the rollout
 # ourselves after the call and treat the spurious error as success when
-# the suffix shows up in the revision list.
+# the suffix shows up in the revision list. Keep the size the same as in
+# deploy.sh, which explains it.
 REV_SUFFIX="deploy-$(date +%s)-$(uuidgen 2>/dev/null | tr 'A-Z' 'a-z' | cut -c1-8 || openssl rand -hex 4)"
 UPDATE_OUT=$(az containerapp update \
     --resource-group "$RESOURCE_GROUP" \
     --name "$CONTAINER_APP_NAME" \
     --image "$ACR_NAME.azurecr.io/${IMAGE_NAME}:latest" \
+    --cpu 2 \
+    --memory 4Gi \
     --revision-suffix "$REV_SUFFIX" \
     --output none 2>&1) || {
     # Confirm whether the revision was actually created despite the error.
@@ -141,7 +146,7 @@ if [[ -f "$ENV_FILE_FOR_KEYS" ]]; then
 fi
 
 # Step 2b-model: Keep model and reasoning defaults in sync with deploy.sh.
-echo "    Syncing Copilot defaults ($COPILOT_MODEL, $COPILOT_REASONING_EFFORT effort)..."
+echo "    Syncing Copilot defaults ($COPILOT_MODEL; $COPILOT_REASONING_EFFORT effort for other models)..."
 az_tolerant containerapp update \
     --resource-group "$RESOURCE_GROUP" \
     --name "$CONTAINER_APP_NAME" \
@@ -186,6 +191,10 @@ az containerapp update \
     --name "$CONTAINER_APP_NAME" \
     --set-env-vars "AGENT_QUEUE_NAME=$AGENT_QUEUE" \
     --output none
+
+echo "    Keeping book files and locking the app..."
+"$(dirname "$0")/persist-books.sh" "$RESOURCE_GROUP" "$CONTAINER_APP_NAME" "$STORAGE_ACCOUNT_NAME"
+"$(dirname "$0")/secure-app.sh" "$RESOURCE_GROUP" "$CONTAINER_APP_NAME"
 
 echo "    Applying scale configuration..."
 "$(dirname "$0")/apply-scale.sh" \

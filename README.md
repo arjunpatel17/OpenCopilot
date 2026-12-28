@@ -3,9 +3,10 @@
 Run GitHub Copilot agents and commands from a Telegram bot or API — deployed on Azure. The web dashboard provides a file explorer and real-time process log viewer.
 
 > **⚠️ Security Notice**
-> - **Authentication is disabled by default** (`AUTH_ENABLED=false`). Enable it before exposing to the internet by setting `AUTH_ENABLED=true` and configuring Azure Entra ID credentials.
-> - **CORS**: The default `.env.example` allows only `localhost`. Update `CORS_ORIGINS` to your actual domain in production.
-> - **`--allow-all` flag**: The Copilot CLI runs with `--allow-all`, granting unrestricted tool access (shell, file writes). Do not expose to untrusted users.
+> - **`--allow-all` flag**: The Copilot CLI runs with `--allow-all`, granting unrestricted tool access (shell, file writes). Anyone who can start an agent run controls the container and its tokens, so keep the deployed app locked to yourself.
+> - **The lock**: `deploy.sh` and `update.sh` run [`secure-app.sh`](secure-app.sh). It requires a Microsoft sign-in, limited to the Azure account that ran it, for the web app and API, and limits the Telegram bot to the usernames in `backend/.env` (`TELEGRAM_ALLOWED_USERS`). It fails if the app still answers anonymous requests. Telegram's webhook, the cron API, the Higgsfield callback and the health check stay reachable; all but the last check a secret of their own.
+> - **Local runs** have no sign-in (`AUTH_ENABLED=false`); don't expose them to a network.
+> - **CORS**: The default `.env.example` allows only `localhost`.
 > - **Telegram setup**: Pass `APP_URL` as an environment variable: `APP_URL=https://your-app-url ./setup-telegram.sh`
 
 ---
@@ -73,24 +74,44 @@ cp /path/to/GithubAgents/skills/*.skill.md workspace/.github/skills/
 
 Or create agents via the web UI after deployment.
 
-### Children's storybooks
+### Children's books
 
-The `storybook-creator` agent and `children-storybook` skill use the Little Story Library engine, copied from the ChildrensBooks repository into `workspace/tools/childrens-books/` together with its existing books. Every finished book is collected in **`workspace/output/childrens-books/<slug>/`**: the reading PDF, offline HTML reader, page overview, manuscript and research notes, plus any current `print/`, `video/`, `instagram/` or `story-video/` exports. Collection checks each social/video package against its own caption or script as well as the book's sources.
+Eight agents make children's books, carousels and story videos with the Little Story Library engine, copied from the ChildrensBooks repository into `workspace/tools/childrens-books/`. Start with `book-workflow`: it checks a book and offers its next step as a button that opens a new session with the right agent.
+
+| Step | Agent | Makes | Credits |
+| --- | --- | --- | --- |
+| Any | `book-workflow` | A check of where a book stands, and its next step | none |
+| 1 | `story-designer` | Research, moral, outline, and a picture of each character and place | 2 a picture |
+| 2 | `book-illustrator` | Sixteen rhymed pages with a generated picture each, reader and PDF | about 30 |
+| 1–2 | `storybook-creator` | A book with drawn (SVG) art instead | none |
+| 2b | `storefront-publisher` | The book's listing on the test store | none |
+| 3 | `instagram-carousel` | Slides, caption and alt text; never posts | none |
+| 4 | `story-video` | The video script (at most 36 sentences, 90 seconds) and kit | none |
+| 5 | `story-video-generator` | The vertical video, with voices, captions and a thumbnail | about 7 a second |
 
 ```
-/agent storybook-creator A gentle Ramayan story about Shabari for ages 1–2
-/storybook-creator Make printer files for where-is-ghanshyam
-/agent story-video Prepare a one-minute video kit for neelkanth-and-the-gentle-lion
-/agent story-video-generator Show the generation plan for neelkanth-and-the-gentle-lion
-/agent instagram-carousel Prepare the same book for Instagram
+/agent book-workflow Krishna lifts Govardhan hill
+/agent book-workflow where-is-ghanshyam
+/agent storybook-creator A gentle Ramayan story about Shabari
+/agent instagram-carousel Prepare where-is-ghanshyam
 ```
 
-- **Local:** install Node.js 22 or newer, then run `npm ci` once in `workspace/tools/childrens-books`.
-- **Azure:** The image includes Node.js 22, Chromium and FFmpeg. It can prepare free video kits (text-free page PNGs, at most 24 sentences/60 seconds preserving the moral, and scenes of at most ten images with separate covers), show the generation plan, and assemble already downloaded clips and narration. The web app, Telegram, API and schedules cannot confirm paid calls, so their Copilot runs have Higgsfield disabled. Locally animated, narrated MP4s from `npm run video` still require macOS voices.
-- **Paid generation:** Open `workspace/` as a trusted folder in interactive VS Code, verify the `story-video-guard` hook, and authenticate the workspace's Higgsfield MCP server. Select `story-video-generator` for one book. It shows the plan and cost before spending, asks for confirmation on each paid call, and starts with a single cover-scene pilot. It uses Kling 4.0 Flash at 9:16, the book's pictures as references, and separate narration in the chosen voice. The assembled MP4 and review sheet are in `tools/childrens-books/dist/story-video-renders/<slug>/`.
-- **Book revisions:** every finished book needs `instagram.json` with exactly five relevant hashtags. Keep any `story-video.json` and exported packages in step with revised words, moral and pictures; use the canonical illustration and full-page review checklists.
-- **Refresh the engine** by applying the ChildrensBooks diff since the last synced commit (currently `f07be0c`, in ChildrensBooks). This carries over removals without replacing books created here:
-  `git -C ../ChildrensBooks diff --binary f07be0c..HEAD | git -C workspace apply --directory=tools/childrens-books`
+Finished work is collected in **`workspace/output/childrens-books/<slug>/`**: the reading PDF, offline reader, manuscript, research, and any current print files, carousel, video kit, joined video and thumbnail. Pictures, voices and clips to judge along the way go to its `review/` folder, and the bot sends them into the chat.
+
+**Pictures and videos cost Higgsfield credits.** Only a Telegram run can spend them, in three steps:
+
+1. Send `/higgsfield` once and sign in. The app keeps the sign-in encrypted; agents never see it.
+2. The agent shows what it would make and the total, and stops. Your reply starts the session that can send requests.
+3. Each paid request then arrives with **Approve** and **Decline** buttons, and waits up to 30 minutes.
+
+The app runs the engine's guard on every Higgsfield call first, so a request that isn't in the approved plan, repeats one already made or exceeds a cap is refused before you see it. API and scheduled runs have no access to Higgsfield. You can also run the same agents in VS Code by opening `workspace/` as a trusted folder: there the `story-video-guard` hook asks for each confirmation.
+
+- **Local setup:** install Node.js 22 or newer, then run `npm ci` in `workspace/tools/childrens-books`. To publish to the test store from your computer, also run `pnpm install --frozen-lockfile` in its `storefront/` folder and `az login`.
+- **Azure:** the image has everything preinstalled. [`persist-books.sh`](persist-books.sh) (run by the deploy scripts) keeps the engine's `dist/` folder, with its paid files, on an Azure Files share. Run [`connect-store.sh`](connect-store.sh) once to let the app add finished books to the test store; it grants write access to the store's catalogue and cover pictures only.
+- **Mac only:** the older animated Lion adaptation (`npm run video`) needs macOS voices.
+- **Refresh the engine** by applying the ChildrensBooks diff since the last synced commit (currently `4b17682`). This carries over removals and keeps books created here:
+  `git -C ../ChildrensBooks diff --binary 4b17682..HEAD | git -C workspace apply --directory=tools/childrens-books`
+  Then compare the changed agents and skills in its `.github/` with their OpenCopilot versions in `workspace/.github/`, and update this commit. Only `scripts/collect.mjs`, its test and one line of `scripts/lib/video.mjs` are OpenCopilot's own.
 
 ---
 
@@ -183,7 +204,11 @@ The script will:
 
 Just send any message to chat with GitHub Copilot. The bot streams the response in real time, editing a single message as text comes in. You'll see tool activity (file reads, web searches, shell commands) inline as `⚡` lines.
 
-The bot maintains **conversation history** (last 10 turns per chat), so follow-up messages like "expand on that" or "now do the same for MSFT" will have context from prior exchanges.
+The bot maintains **conversation history** (last 10 turns per chat, kept across restarts), so follow-up messages like "expand on that" or "now do the same for MSFT" will have context from prior exchanges.
+
+An agent whose file sets `continues-in-chat: true` also gets your plain replies: after `/agent story-designer …` asks a question, just answer it. `/clear` or another `/agent` command ends that.
+
+An agent can offer a next command as a button by ending its reply with a fenced block marked `run`. The button opens a new session with a fresh history.
 
 ### Running agents
 
@@ -219,9 +244,21 @@ When an agent name is provided after `/plan`, it uses that agent's instructions 
 Add `--model <id>` to any message to use a specific model:
 
 ```
---model claude-opus-5.5-1m explain quantum computing
-/agent stock-analysis --model gpt-6.1-sol AAPL
+--model claude-opus-5.6-1m explain quantum computing
+/agent stock-analysis --model gpt-6.3-astra AAPL
 ```
+
+The default is **Copilot Fusion at Max effort** (`COPILOT_MODEL=hydrafusion-max`).
+[Copilot Fusion](https://docs.github.com/en/copilot/concepts/models/copilot-fusion)
+picks the models, and their reasoning effort, for each request. When it has one
+model replace another's draft, OpenCopilot shows only the final answer. Fusion
+works with about 272K tokens at a time; for longer material choose a 1M-context
+model, such as `claude-opus-5.6-1m`.
+
+`COPILOT_REASONING_EFFORT=high` applies to the other models, in both code/agent
+runs and read-only plan mode. Set it to another level, or to an empty string to
+leave the CLI's own setting untouched. Haiku 4.5 and Auto have no fixed effort,
+so those runs omit it. A `--model` in a message always wins over `COPILOT_MODEL`.
 
 Use `/models` in Telegram or `GET /api/models` for the current account's model
 choices. OpenCopilot reads the authenticated Copilot model catalog, excludes
@@ -230,33 +267,24 @@ the cache on access after five minutes. Failed requests retain the last successf
 catalog and retry after one minute; before discovery, a current public fallback
 list is used. Model discovery does not run an AI prompt or consume an LLM turn.
 
-The November 29, 2026 catalog includes Claude Opus 5.5, Opus 4.8 fast (preview),
-Sonnet 5/5.5 and Haiku 4.5/5.5; GPT-6.2 Sol/Astra, GPT-6.1 Sol/Terra, GPT-6
-Sol/Luna/Astra, GPT-5.6 Sol/Luna and GPT-5.3-Codex; Gemini 4
-Argon/Carbon/Hydrogen/Neon and 3.8 Flash; MAI Code 2/2 Flash and
-MAI-Code-1.1-Flash; Grok 4.6/4.7; Kimi K3; and Auto. Claude and GPT appear first.
-Retired public choices are removed from the fallback; any remaining annual-plan
-exceptions are shown only when the authenticated account offers them. Fable is
-excluded from both catalogs because Anthropic retains its prompts/outputs by
-default. The container pins Copilot CLI **1.0.117**; rebuild with `./update.sh`
-to apply these changes to Azure.
+The fallback list, checked on December 27, 2026, has Copilot Fusion at Max and
+Standard effort; Claude Opus 5.5/5.6, Sonnet 5/5.5/5.6 and Haiku 5.5; GPT-6.3
+Astra, GPT-6.2 Sol/Astra, GPT-6.1 Sol/Terra, GPT-6 Sol/Luna/Astra, GPT-5.6
+Sol/Luna and GPT-5.3-Codex; Gemini 4 Carbon/Hydrogen/Neon; MAI Code 2/2 Flash;
+Grok 4.7; and Auto. Retired models appear only if the authenticated account still
+offers them. Availability depends on the Copilot account's plan and model policies.
 
-The default is **Claude Opus 5.5, 1M context, High reasoning**
-(`COPILOT_MODEL=claude-opus-5.5-1m`, `COPILOT_REASONING_EFFORT=high`).
-Both code/agent runs and read-only plan mode pass `--reasoning-effort high`
-explicitly, rather than inheriting a saved CLI preference. Override
-`COPILOT_REASONING_EFFORT` to change it, or set it to an empty string to leave
-the CLI's effort setting untouched. Per-request model overrides still win over
-`COPILOT_MODEL`; the configured reasoning effort applies to both modes. Haiku
-4.5 and Auto have no configurable fixed effort, so those runs omit that flag and
-log the exception.
+- **`-1m` choices** are the base Claude model plus the CLI's `--context long_context`
+  option, not separate models. Other providers use their own context limits.
+- **Copilot Fusion** isn't in the model catalog, so OpenCopilot adds it to the list
+  and turns on the CLI's experimental mode for those runs only.
+- **Data retention.** By default Anthropic keeps the prompts and outputs of Claude
+  Fable, which OpenCopilot never offers, and of Claude Opus 5.6. Fusion can also use
+  Opus 5.6 on business accounts. To rule it out, turn it off in Copilot's
+  [model policies](https://docs.github.com/en/copilot/how-tos/copilot-on-github/set-up-copilot/configure-access-to-ai-models).
 
-The `-1m` choices for supported Claude
-models map to the base model ID plus the CLI's `--context long_context` option;
-they are not separate model IDs. These verified CLI tiers are independent of
-the standard context limit returned by the public model API. Other providers
-use their native context limits.
-Availability still depends on the Copilot account's plan and model policies.
+The container pins Copilot CLI **1.0.117**; rebuild with `./update.sh` to apply
+model changes to Azure.
 
 ### Introspection commands
 
@@ -268,6 +296,7 @@ Availability still depends on the Copilot account's plan and model policies.
 | `/models` | List available AI models |
 | `/mcps` | List configured MCP servers |
 | `/version` | Show Copilot CLI version |
+| `/higgsfield` | Connect Higgsfield, or show its credit balance (`/higgsfield disconnect` to sign out) |
 
 ### Utility commands
 
@@ -382,6 +411,7 @@ OpenCopilot/
 │   │   │   ├── chat.py          # Chat (WebSocket + REST)
 │   │   │   ├── files.py         # File explorer API
 │   │   │   ├── logs.py          # Process logs (REST + WebSocket)
+│   │   │   ├── higgsfield.py    # Gateway and sign-in callback
 │   │   │   └── telegram.py      # Telegram webhook
 │   │   ├── services/
 │   │   │   ├── copilot.py       # Copilot CLI wrapper + activity log
@@ -389,6 +419,10 @@ OpenCopilot/
 │   │   │   ├── blob_storage.py  # Azure Blob / local storage
 │   │   │   ├── response_parser.py
 │   │   │   ├── session_manager.py
+│   │   │   ├── higgsfield.py    # Higgsfield sign-in and MCP client
+│   │   │   ├── higgsfield_gateway.py  # Guard and approval for every Higgsfield call
+│   │   │   ├── telegram_approvals.py  # Approve / Decline buttons
+│   │   │   ├── telegram_chat.py # Chat memory kept in storage
 │   │   │   └── telegram_bot.py  # Telegram message handler
 │   │   └── models/              # Pydantic models
 │   ├── requirements.txt
@@ -403,6 +437,10 @@ OpenCopilot/
 │       └── skills/              # .skill.md files
 ├── Dockerfile                   # Container image
 ├── deploy.sh                    # Azure deployment script
+├── update.sh                    # Rebuild and redeploy after changes
+├── secure-app.sh                # Locks the deployed app to its owner
+├── persist-books.sh             # Keeps paid book files across restarts
+├── connect-store.sh             # Lets the app add books to the test store
 ├── setup-telegram.sh            # Telegram bot setup script
 └── .gitignore
 ```
@@ -431,8 +469,9 @@ OpenCopilot/
 | `/api/logs/snapshot` | GET | Current log buffer + active process |
 | `/api/logs/stream` | WebSocket | Live process log stream |
 | `/api/telegram/webhook` | POST | Telegram webhook |
-| `/api/telegram/setup-webhook` | POST | Register webhook |
-| `/api/telegram/webhook` | DELETE | Remove webhook |
+| `/api/telegram/setup-webhook` | POST, DELETE | Register / remove webhook |
+| `/api/higgsfield/callback` | GET | End of a Higgsfield sign-in started in Telegram |
+| `/api/higgsfield/mcp` | POST | Higgsfield gateway for agent runs (requires that run's key) |
 | `/api/cron/due` | GET | List due cron jobs (requires `X-Cron-Secret`) |
 | `/api/cron/run/{job_id}` | POST | Execute a cron job (requires `X-Cron-Secret`) |
 
@@ -451,5 +490,7 @@ OpenCopilot/
 | `AZURE_CLIENT_ID` | If auth | Entra ID client ID |
 | `TELEGRAM_BOT_TOKEN` | For Telegram | Bot token from @BotFather |
 | `TELEGRAM_WEBHOOK_SECRET` | For Telegram | Webhook verification secret |
-| `TELEGRAM_ALLOWED_USERS` | No | JSON array of allowed Telegram usernames |
+| `TELEGRAM_ALLOWED_USERS` | For paid requests | JSON array of allowed Telegram usernames; empty allows everyone |
+| `APPROVAL_TIMEOUT` | No | Seconds a paid request waits for Approve or Decline (default: `1800`) |
+| `SERVER_PORT` | If not 8000 | Port the server listens on, for the Higgsfield gateway |
 | `CORS_ORIGINS` | No | Allowed CORS origins (default: `["*"]`) |

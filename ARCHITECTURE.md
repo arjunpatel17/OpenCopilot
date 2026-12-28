@@ -78,6 +78,7 @@ OpenCopilot is a cloud-native application that lets users run GitHub Copilot age
 │       │   ├── files.py         # Upload, download, browse blob storage
 │       │   ├── logs.py          # Log snapshot + WS streaming
 │       │   ├── cron.py          # Queue a scheduled run, poll run status
+│       │   ├── higgsfield.py    # Higgsfield gateway and sign-in callback
 │       │   └── telegram.py      # Webhook receive/setup
 │       └── services/
 │           ├── copilot.py       # Runs Copilot CLI, streams output, manages logs
@@ -89,16 +90,24 @@ OpenCopilot is a cloud-native application that lets users run GitHub Copilot age
 │           ├── cron_runner.py      # Executes runs off the request path
 │           ├── job_queue.py        # Azure Queue hand-off + KEDA scale signal
 │           ├── run_store.py        # Durable run records clients poll
-│           └── telegram_bot.py     # Telegram message handling + history
+│           ├── higgsfield.py       # Higgsfield sign-in and MCP client
+│           ├── higgsfield_gateway.py  # Guard and approval for every Higgsfield call
+│           ├── telegram_approvals.py  # Approve / Decline buttons
+│           ├── telegram_chat.py    # Per-chat history and state (blob-backed)
+│           └── telegram_bot.py     # Telegram message handling
 ├── frontend/
 │   ├── index.html               # Two-panel dashboard (file explorer + logs)
 │   ├── css/style.css            # Dark theme, VS Code-inspired
 │   └── js/app.js               # File tree, log streaming, preview modal
 ├── workspace/                   # Mounted volume for .agent.md / .skill.md files
 ├── Dockerfile                   # Python 3.12 + standalone copilot CLI
+├── fonts.conf                   # Same-width free fonts for the ones the books name
 ├── deploy.sh                    # Provisions Azure resources, builds & deploys
 ├── update.sh                    # Rebuilds image and restarts container
 ├── apply-scale.sh               # Container App scale rules (shared by both)
+├── secure-app.sh                # Sign-in and Telegram allow-list (shared by both)
+├── persist-books.sh             # Azure Files share for the book engine (shared by both)
+├── connect-store.sh             # One-time access to the ChildrensBooks test store
 └── setup-telegram.sh            # Interactive Telegram bot setup
 ```
 
@@ -143,10 +152,30 @@ Telegram ──webhook──▶ /api/telegram/webhook ──▶ telegram_bot.py
                                                     ├── parse command (/agent, /plan, etc.)
                                                     ├── call copilot service
                                                     ├── stream + edit message in chat
-                                                    └── store history (10 turns, 4000 chars)
+                                                    ├── turn paid requests and next steps into buttons
+                                                    └── store history (10 turns, 12,000 chars)
 ```
 
-Commands like `/agent <name> <prompt>` trigger the same Copilot service. Responses are streamed by editing the Telegram message progressively. Per-chat history (in-memory, last 10 turns) provides conversation context.
+Commands like `/agent <name> <prompt>` trigger the same Copilot service. Responses are streamed by editing the Telegram message progressively. Per-chat history (last 10 turns, in `sessions/telegram/`) provides conversation context. It is stored because the app usually scales to zero before the user replies.
+
+### Paid requests (Higgsfield)
+
+The children's book agents can spend the owner's Higgsfield credits, so nothing they send reaches Higgsfield directly:
+
+```
+copilot CLI ──MCP──▶ /api/higgsfield/mcp ──▶ higgsfield_gateway.py
+ (run key)                                       │
+                                                 ├── engine guard: free, refuse or ask?
+                                                 ├── ask: Approve / Decline in Telegram (30 min)
+                                                 └── higgsfield.py ──▶ mcp.higgsfield.ai
+                                                      (owner's token)
+```
+
+- **Who gets access.** Only a Telegram run, by an allow-listed user, of an agent that lists `higgsfield/*`. Every other run passes `--disable-mcp-server higgsfield`.
+- **Two human steps.** A run started by a command can't spend; one started by the user's reply to a plan can, one tap per request.
+- **Why not the CLI's hooks.** With `--allow-all` in an untrusted folder the CLI skips repository hooks, and a hook that times out lets the call through. The gateway refuses whenever the guard or the approval fails. The workspace's own hook still protects VS Code sessions, and steps aside when `OPENCOPILOT_GATEWAY` is set.
+- **No double spending.** The record of a paid request is stored before the request is sent, so a crash can't lose it. A call is repeated only after a refusal that means it wasn't processed (an expired token or session). If the CLI gives up on a call, its approval is withdrawn. If Higgsfield doesn't answer an approved request, the agent is told to look for the job instead of sending it again.
+- **Secrets.** The sign-in is encrypted in `private/higgsfield.json` with a key derived from the webhook secret. Agents' processes don't receive the bot's secrets, and on Linux can't read the server's environment.
 
 ### Scheduled Jobs (asynchronous)
 
@@ -194,7 +223,7 @@ copilot --output-format json --allow-all [--agent <agent>] [--model <model>] -p 
 | `--output-format json` | JSONL event stream (deltas, tool calls, errors) |
 | `--allow-all` | Enable all permissions (tools, paths, URLs) |
 | `--agent <agent>` | Use a custom agent (resolved by name from `.agent.md` files) |
-| `--model <model>` | Override AI model (e.g., `claude-opus-4.6-1m`) |
+| `--model <model>` | AI model (default `hydrafusion-max`, which also needs `--experimental`) |
 | `--available-tools` | Restrict tools (used in plan mode for read-only: `read`, `search`, `web`) |
 | `-p <prompt>` | Non-interactive prompt (exits after completion) |
 
@@ -204,7 +233,8 @@ The backend reads JSONL events from stdout and dispatches them:
 
 | Event type | Action |
 |-----------|--------|
-| `assistant.message_delta` | Yield text chunk to client |
+| `assistant.message_delta` | Yield text chunk to client, except a Copilot Fusion draft |
+| `assistant.message` | Yield the answer Fusion chose, if it wasn't streamed |
 | `tool.execution_start` | Emit tool event marker (`\x00TOOL:name\|desc`) |
 | `assistant.turn_start` | Insert turn separator |
 | `session.error` | Yield error, kill process |
@@ -237,11 +267,18 @@ You are a stock analyst. Given a ticker and price...
 
 Used for: user-uploaded files, Copilot-generated files, chat session JSON (`sessions/{uuid}.json`), agent/skill markdown files.
 
+The container's disk is wiped at every start, so in Azure:
+
+- **At startup** the workspace is restored from storage, and agent runs wait for it. Files the image ships keep the image's version, except the books, pictures and paid-job records that agents edit (`_AGENT_EDITED`): an edit survives restarts until a deploy changes the same file, and even then a copy is kept in `private/replaced/`.
+- **After each run** only files whose contents changed are uploaded. Before each paid request, the files in `_AGENT_EDITED` are uploaded too.
+- **The book engine's `dist/`** is an Azure Files share, because one book's paid files run to hundreds of megabytes.
+- `sessions/`, `cron/` and `private/` hold the app's own state and never enter the workspace.
+
 ## Authentication
 
 Controlled by `AUTH_ENABLED` env var:
 
-- **Disabled** (default, local dev): All requests get a dummy user identity.
+- **Disabled** (default): All requests get a dummy user identity. The deployed app uses this mode behind Container Apps' built-in Microsoft sign-in, which `secure-app.sh` limits to the owner.
 - **Enabled** (production): Validates Azure Entra ID JWT tokens (RS256). Checks audience, issuer, and expiration. JWKS keys are fetched and cached from Microsoft's discovery endpoint.
 
 ## Real-Time Logs
@@ -263,9 +300,9 @@ The Copilot service maintains an in-memory activity log (last 500 entries) with 
 4. Container Apps Environment + Container App — runs the FastAPI server on port 8000, scales 0–1 replicas
 5. Azure Function App — timer trigger for cron job execution (Consumption plan, runs every 1 min)
 
-`update.sh` rebuilds the image in ACR and restarts the container app.
+`update.sh` rebuilds the image in ACR and restarts the container app. Both scripts finish with `persist-books.sh` (the `dist/` share), `secure-app.sh` (the lock, which it verifies) and `apply-scale.sh`.
 
-The **Dockerfile** installs Python 3.12, the standalone GitHub Copilot CLI (`@github/copilot` via npm), and mounts `/workspace` for agent/skill files.
+The **Dockerfile** installs Python 3.12, the standalone GitHub Copilot CLI (`@github/copilot` via npm), and mounts `/workspace` for agent/skill files. It also installs Chromium, FFmpeg and the fonts the book engine needs. The app gets 2 CPUs and 4 GiB, because an agent running the books' layout test uses 1.8 GB.
 
 ## Scheduled Jobs (Cron)
 
@@ -311,7 +348,7 @@ Telegram                    Container App                 Azure Function
 | `TELEGRAM_WEBHOOK_SECRET` | Webhook verification secret |
 | `WORKSPACE_DIR` | Agent/skill file location (default: `/workspace`) |
 | `AUTH_ENABLED` | Toggle Azure AD auth (`true`/`false`) |
-| `COPILOT_MODEL` | Default AI model |
+| `COPILOT_MODEL` | Default AI model (`hydrafusion-max`: Copilot Fusion at Max effort) |
 | `CORS_ORIGINS` | Allowed CORS origins (default: `["*"]`) |
 | `AZURE_COMM_CONNECTION_STRING` | Azure Communication Services (for cron email) |
 | `EMAIL_SENDER_ADDRESS` | Sender email address for cron notifications |

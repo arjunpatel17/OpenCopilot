@@ -49,6 +49,7 @@ async def update_agent(name: str, update: AgentUpdate, user: dict = Depends(get_
         argument_hint=update.argument_hint if update.argument_hint is not None else existing.argument_hint,
         tools=update.tools if update.tools is not None else existing.tools,
         skills=update.skills if update.skills is not None else existing.skills,
+        continues_in_chat=existing.continues_in_chat,
         body=update.body if update.body is not None else existing.body,
     )
     agent_parser.save_agent(_agents_dir(), updated)

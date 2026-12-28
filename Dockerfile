@@ -81,8 +81,9 @@ RUN if [ -f /workspace/tools/card-generator/requirements.txt ]; then \
         chmod -R a+rX /opt/playwright ; \
     fi
 
-# The children's book engine (storybook-creator agent) needs its locked npm
-# packages and the Chromium build its own Playwright version expects.
+# The children's book engine needs its locked npm packages and the Chromium
+# build its own Playwright version expects. The store publisher also needs these
+# four packages of the storefront app, at its pnpm-lock.yaml versions.
 # Use system FFmpeg and ffprobe for story-video assembly with npm scripts disabled.
 # The separate locally narrated animation still needs macOS voices.
 ENV FFMPEG_BIN=/usr/bin/ffmpeg \
@@ -90,10 +91,23 @@ ENV FFMPEG_BIN=/usr/bin/ffmpeg \
 RUN if [ -f /workspace/tools/childrens-books/package-lock.json ]; then \
         cd /workspace/tools/childrens-books && \
         npm ci --ignore-scripts --no-audit --no-fund && \
+        npm install --no-save --ignore-scripts --no-audit --no-fund \
+            @azure/cosmos@4.10.2 @azure/identity@4.14.1 @azure/storage-blob@12.34.0 zod@4.6.7 && \
+        npm cache clean --force && \
         mkdir -p /opt/playwright && \
         npx playwright install --with-deps chromium && \
         chmod -R a+rX /opt/playwright ; \
     fi
+
+# The books are set in Segoe UI. Selawik is Microsoft's free font with the same
+# letter widths; fonts.conf puts it in Segoe UI's place.
+RUN curl -fsSL -o /tmp/selawik.zip \
+        https://github.com/microsoft/Selawik/releases/download/1.01/Selawik_Release.zip \
+    && echo "3f62c51e05e3b5a1e6241cf92a371f0be2ea1183aa87b30718bbd40832a8d423  /tmp/selawik.zip" | sha256sum -c \
+    && python -c "import zipfile; z = zipfile.ZipFile('/tmp/selawik.zip'); z.extractall('/usr/local/share/fonts/selawik', [n for n in z.namelist() if n.endswith('.ttf')])" \
+    && rm /tmp/selawik.zip
+COPY fonts.conf /etc/fonts/local.conf
+RUN fc-cache -f && fc-match "Segoe UI" | grep Selawik
 
 # gh auth: at runtime, GH_TOKEN env var will authenticate automatically
 # Create a gh wrapper that uses GH_REPO_TOKEN for repo operations

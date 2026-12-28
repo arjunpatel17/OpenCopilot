@@ -27,7 +27,9 @@ AGENT_QUEUE="agent-runs"
 # Copilot LLM model used for agent runs. Must be a model available to the
 # Copilot CLI for the GH_TOKEN account (see https://api.githubcopilot.com/models).
 # Avoid "-internal" variants — those are gated to GitHub employees only.
-COPILOT_MODEL="claude-opus-5.5-1m"
+# hydrafusion-max is Copilot Fusion at max effort, which that list omits. Fusion
+# chooses its own reasoning effort; the setting below is for the other models.
+COPILOT_MODEL="hydrafusion-max"
 COPILOT_REASONING_EFFORT="high"
 
 # GitHub tokens for the container:
@@ -140,6 +142,8 @@ fi
 
 # ---------- Step 7: Deploy Container App ----------
 echo ">>> Step 7/7: Deploying container app..."
+# An agent plus the book layout test's Chromium needs 1.8 GB. Keep the size the
+# same as in update.sh.
 az containerapp create \
     --resource-group "$RESOURCE_GROUP" \
     --name "$CONTAINER_APP_NAME" \
@@ -152,8 +156,8 @@ az containerapp create \
     --ingress external \
     --min-replicas 0 \
     --max-replicas 1 \
-    --cpu 1 \
-    --memory 2Gi \
+    --cpu 2 \
+    --memory 4Gi \
     --env-vars \
         "GH_TOKEN=secretref:gh-token" \
         "GH_REPO_TOKEN=secretref:gh-repo-token" \
@@ -388,7 +392,7 @@ if [[ -n "${TELEGRAM_TOKEN:-}" && "${TELEGRAM_TOKEN:-}" != "" ]]; then
         # Set bot commands
         curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_TOKEN}/setMyCommands" \
             -H "Content-Type: application/json" \
-            -d '{"commands": [{"command": "start", "description": "Show help and usage info"},{"command": "agent", "description": "Run an agent: /agent name prompt"}]}' > /dev/null 2>&1
+            -d '{"commands": [{"command": "start", "description": "Show help and usage info"},{"command": "agent", "description": "Run an agent: /agent name prompt"},{"command": "higgsfield", "description": "Connect Higgsfield for pictures and videos"},{"command": "clear", "description": "Forget the conversation and start fresh"}]}' > /dev/null 2>&1
 
         echo "    Telegram webhook registered: ${WEBHOOK_URL}"
         echo "    Bot: @${BOT_USERNAME}"
@@ -401,6 +405,13 @@ else
     echo ">>> Step 11: Skipping Telegram (no TELEGRAM_BOT_TOKEN in backend/.env)"
     echo "    To add Telegram later: APP_URL=https://$APP_URL ./setup-telegram.sh"
 fi
+
+# ---------- Step 12: Keep book files, and lock the app to its owner ----------
+echo ">>> Step 12: Keeping book files and locking the app..."
+"$(dirname "$0")/persist-books.sh" "$RESOURCE_GROUP" "$CONTAINER_APP_NAME" "$STORAGE_ACCOUNT_NAME"
+"$(dirname "$0")/secure-app.sh" "$RESOURCE_GROUP" "$CONTAINER_APP_NAME"
+"$(dirname "$0")/apply-scale.sh" \
+    "$RESOURCE_GROUP" "$CONTAINER_APP_NAME" "$STORAGE_ACCOUNT_NAME" "$AGENT_QUEUE"
 
 echo ""
 echo "============================================"

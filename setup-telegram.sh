@@ -141,6 +141,7 @@ az containerapp update \
     --set-env-vars \
         "TELEGRAM_BOT_TOKEN=secretref:telegram-token" \
         "TELEGRAM_WEBHOOK_SECRET=secretref:telegram-secret" \
+        "TELEGRAM_ALLOWED_USERS=${ALLOWED_USERS_JSON}" \
     --output none 2>/dev/null
 
 echo "  ✓ Container updated and restarting"
@@ -174,7 +175,9 @@ curl -s -X POST "https://api.telegram.org/bot${BOT_TOKEN}/setMyCommands" \
     -d '{
         "commands": [
             {"command": "start", "description": "Show help and usage info"},
-            {"command": "agent", "description": "Run an agent: /agent name prompt"}
+            {"command": "agent", "description": "Run an agent: /agent name prompt"},
+            {"command": "higgsfield", "description": "Connect Higgsfield for pictures and videos"},
+            {"command": "clear", "description": "Forget the conversation and start fresh"}
         ]
     }' > /dev/null 2>&1
 

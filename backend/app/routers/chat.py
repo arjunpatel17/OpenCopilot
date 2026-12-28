@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 from datetime import datetime, timezone
@@ -71,7 +72,7 @@ async def chat_sync(request: ChatRequest, user: dict = Depends(get_current_user)
     raw_output = await copilot.run_copilot_sync(prompt, agent_name, model_name=model_name)
 
     # Sync any files created by the copilot to blob storage
-    blob_storage.sync_workspace_to_storage()
+    await asyncio.to_thread(blob_storage.sync_workspace_to_storage)
 
     # Parse output
     contents = response_parser.parse_copilot_output(raw_output)
@@ -177,7 +178,7 @@ async def chat_stream(websocket: WebSocket):
             contents = response_parser.parse_copilot_output(raw)
 
             # Sync any files created by the copilot to blob storage
-            blob_storage.sync_workspace_to_storage()
+            await asyncio.to_thread(blob_storage.sync_workspace_to_storage)
 
             assistant_msg = ChatMessage(
                 role=MessageRole.assistant,

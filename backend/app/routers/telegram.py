@@ -46,7 +46,7 @@ async def setup_webhook(request: Request, user: dict = Depends(get_current_user)
     return result
 
 
-@router.delete("/webhook")
+@router.delete("/setup-webhook")
 async def remove_webhook(user: dict = Depends(get_current_user)):
     """Remove the Telegram webhook."""
     if not settings.telegram_bot_token:

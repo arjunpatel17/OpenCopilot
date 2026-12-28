@@ -1,5 +1,7 @@
 import asyncio
+import ctypes
 import logging
+import sys
 import time
 import uuid
 from contextlib import asynccontextmanager, suppress
@@ -9,11 +11,23 @@ from fastapi.staticfiles import StaticFiles
 from pathlib import Path
 from starlette.middleware.base import BaseHTTPMiddleware
 from app.config import settings
-from app.routers import agents, skills, chat, files, telegram, logs, cron
+from app.routers import agents, skills, chat, files, telegram, logs, cron, higgsfield
+from app.services import blob_storage
 from app.logging_config import setup_logging, request_id_var
 
 setup_logging(log_level=settings.log_level)
 logger = logging.getLogger(__name__)
+
+
+def _hide_process_secrets() -> None:
+    """Keep agents from reading this process's environment.
+
+    Agents run as the same user, so on Linux they could otherwise read the
+    app's secrets from /proc and answer their own approval requests.
+    """
+    if sys.platform == "linux":
+        PR_SET_DUMPABLE = 4
+        ctypes.CDLL(None).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
 
 
 async def _background_startup() -> None:
@@ -36,18 +50,19 @@ async def _background_startup() -> None:
     # synchronous (blocking) I/O calls, so run them in a worker thread to avoid
     # stalling the event loop.
     try:
-        from app.services.blob_storage import (
-            restore_workspace_from_storage,
-            sync_workspace_to_storage,
-        )
-        restored = await asyncio.to_thread(restore_workspace_from_storage)
+        restored = await asyncio.to_thread(blob_storage.restore_workspace_from_storage)
         if restored:
             logger.info("Restored %d files from blob storage", restored)
-        synced = await asyncio.to_thread(sync_workspace_to_storage)
+    except Exception:
+        logger.exception("Failed to restore workspace from blob storage")
+    finally:
+        blob_storage.restore_finished.set()
+    try:
+        synced = await asyncio.to_thread(blob_storage.sync_workspace_to_storage)
         if synced:
             logger.info("Synced %d workspace files to blob storage", synced)
     except Exception:
-        logger.exception("Failed to restore workspace from blob storage")
+        logger.exception("Failed to sync workspace to blob storage")
 
     # Discover models from the authenticated Copilot catalog (no LLM query).
     try:
@@ -73,8 +88,10 @@ async def lifespan(app: FastAPI):
             "blob_storage_configured": bool(settings.azure_storage_connection_string),
         },
     )
+    _hide_process_secrets()
     # Kick off heavy startup work in the background so the server can bind and
     # begin serving (and pass the Container Apps startup probe) immediately.
+    blob_storage.restore_finished = asyncio.Event()
     startup_task = asyncio.create_task(_background_startup())
     # Drains the agent run queue; also what holds the replica open during a run.
     from app.services.cron_runner import consumer_loop
@@ -176,6 +193,7 @@ app.include_router(files.router)
 app.include_router(telegram.router)
 app.include_router(logs.router)
 app.include_router(cron.router)
+app.include_router(higgsfield.router)
 
 # Serve frontend static files (must be last — catches all unmatched routes)
 frontend_dir = Path(__file__).parent.parent.parent / "frontend"

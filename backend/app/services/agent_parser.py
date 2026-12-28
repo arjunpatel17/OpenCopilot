@@ -33,6 +33,7 @@ def load_agent(file_path: Path) -> AgentDetail:
         argument_hint=fm.get("argument-hint", ""),
         tools=fm.get("tools", []),
         skills=fm.get("skills", []),
+        continues_in_chat=fm.get("continues-in-chat", False),
         body=body,
         raw_content=raw,
     )
@@ -46,6 +47,7 @@ def save_agent(agents_dir: Path, agent: AgentCreate, body_override: str | None =
         "argument-hint": agent.argument_hint,
         "tools": agent.tools,
         "skills": agent.skills,
+        **({"continues-in-chat": True} if agent.continues_in_chat else {}),
     }
     body = body_override if body_override is not None else agent.body
     content = build_markdown_file(fm, body)

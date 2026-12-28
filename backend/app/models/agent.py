@@ -18,6 +18,8 @@ class AgentDetail(BaseModel):
     argument_hint: str = ""
     tools: list[str] = []
     skills: list[str] = []
+    # Plain Telegram replies after a run go back to this agent.
+    continues_in_chat: bool = False
     body: str = ""
     raw_content: str = ""
 
@@ -28,6 +30,7 @@ class AgentCreate(BaseModel):
     argument_hint: str = ""
     tools: list[str] = Field(default_factory=lambda: ["edit", "agent", "search", "web"])
     skills: list[str] = []
+    continues_in_chat: bool = False
     body: str = ""
 
 

@@ -13,7 +13,7 @@ import asyncio
 import json
 import logging
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 from app.config import settings
 from app.services import job_queue
@@ -53,9 +53,24 @@ async def release(handle) -> None:
 
 @asynccontextmanager
 async def hold(reason: str):
-    """Hold a replica open for the duration of the block."""
+    """Hold a replica open for the duration of the block, however long it runs."""
     handle = await acquire(reason)
+
+    async def keep() -> None:
+        nonlocal handle
+        while True:
+            await asyncio.sleep(settings.activity_lease_ttl / 2)
+            # A message's time to live can't be extended, so send a new one.
+            fresh = await acquire(reason)
+            if fresh is not None:
+                expiring, handle = handle, fresh
+                await release(expiring)
+
+    keeper = asyncio.create_task(keep())
     try:
         yield
     finally:
+        keeper.cancel()
+        with suppress(asyncio.CancelledError):
+            await keeper
         await release(handle)
